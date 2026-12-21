@@ -1,0 +1,210 @@
+package ledger
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/yfbyek/arena-exchange/internal/ids"
+	"github.com/yfbyek/arena-exchange/pkg/money"
+)
+
+// place is a short way to place an order with a fresh id. place 用新 id 下一张单的简写。
+func place(t *testing.T, l *Ledger, uid int64, side string, price, qty int64, key string) Order {
+	t.Helper()
+	o, replay, err := l.PlaceOrder(context.Background(), PlaceOrderInput{
+		OrderID: ids.NewID(), UserID: uid, Side: side, Price: price, Qty: qty, IdemKey: key,
+	})
+	require.NoError(t, err)
+	require.False(t, replay)
+	return o
+}
+
+// TestConcurrentHolds (GUIDE Step 6): the user has exactly enough USDT for 50 one-lot orders at
+// price 1.00 (quote = 100 ticks × 1 lot = 100 micro-USDT each). 100 goroutines place one order each
+// with distinct keys. Exactly 50 must succeed and 50 get ErrInsufficientFunds — never 51 — because
+// the conditional UPDATE checks and debits in one locked statement.
+// 用户的 USDT 正好够 50 张「价格 1.00、数量 1 手」的买单（每张冻结 100 微 USDT）。
+// 100 个 goroutine 用不同的键各下一张。必须恰好 50 成功、50 余额不足，绝不会 51，
+// 因为条件更新在同一条加锁语句里完成检查和扣款。
+func TestConcurrentHolds(t *testing.T) {
+	l, db := newLedger(t)
+	uid := newUser(t, l)
+	price, qty := 1*usdt, money.Lot // 1.00 USDT, 0.0001 BTC
+	perOrder := money.Quote(price, qty)
+	require.Equal(t, int64(100), perOrder)
+	fund(t, l, uid, 50*perOrder, 0)
+
+	var ok, insufficient atomic.Int64
+	var wg sync.WaitGroup
+	errs := make(chan error, 100)
+	for i := range 100 {
+		wg.Go(func() {
+			_, _, err := l.PlaceOrder(context.Background(), PlaceOrderInput{
+				OrderID: ids.NewID(), UserID: uid, Side: "buy", Price: price, Qty: qty,
+				IdemKey: fmt.Sprintf("k-%d", i),
+			})
+			switch {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, ErrInsufficientFunds):
+				insufficient.Add(1)
+			default:
+				errs <- err // anything else (e.g. a deadlock) is a real failure 其他错误（比如死锁）都算失败
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("unexpected error: %v", err)
+	}
+	require.Equal(t, int64(50), ok.Load())
+	require.Equal(t, int64(50), insufficient.Load())
+	require.Equal(t, Balance{Asset: "USDT", Available: 0, Held: 50 * perOrder}, bal(t, l, uid, "USDT"))
+	require.Equal(t, 50, count(t, db, `SELECT COUNT(*) FROM orders WHERE user_id = ?`, uid))
+	require.Equal(t, 50, count(t, db, `SELECT COUNT(*) FROM journals WHERE type = 'hold'`))
+	require.Equal(t, 50, count(t, db, `SELECT COUNT(*) FROM outbox`))
+	requireEntriesSumZero(t, db)
+}
+
+// TestPlaceOrderHolds: a buy holds Quote(price, qty) USDT, a sell holds qty BTC; held_remaining
+// equals that amount and status is "new".
+// 买单冻结 Quote(price, qty) USDT，卖单冻结 qty BTC；held_remaining 等于冻结额，状态为 new。
+func TestPlaceOrderHolds(t *testing.T) {
+	l, _ := newLedger(t)
+	uid := newUser(t, l)
+	require.NoError(t, l.Faucet(context.Background(), uid, nowUTC()))
+
+	buy := place(t, l, uid, "buy", 50_000*usdt, btc/10, "b1") // 0.1 BTC @ 50,000 → 5,000 USDT
+	require.Equal(t, 5_000*usdt, buy.HeldRemaining)
+	require.Equal(t, "new", buy.Status)
+	sell := place(t, l, uid, "sell", 60_000*usdt, btc/4, "s1") // holds 0.25 BTC
+	require.Equal(t, btc/4, sell.HeldRemaining)
+
+	require.Equal(t, Balance{Asset: "USDT", Available: 5_000 * usdt, Held: 5_000 * usdt}, bal(t, l, uid, "USDT"))
+	require.Equal(t, Balance{Asset: "BTC", Available: btc * 3 / 4, Held: btc / 4}, bal(t, l, uid, "BTC"))
+}
+
+// TestPlaceOrderIdempotent: the same Idempotency-Key twice → one journal, one hold, and the second
+// call returns the original order with replay=true (even though the API minted a new order id).
+// 同一个幂等键调用两次 → 只有一条 journal、一次冻结，第二次返回原订单且 replay=true（即使接口生成了新的订单号）。
+func TestPlaceOrderIdempotent(t *testing.T) {
+	l, db := newLedger(t)
+	uid := newUser(t, l)
+	require.NoError(t, l.Faucet(context.Background(), uid, nowUTC()))
+	in := PlaceOrderInput{OrderID: ids.NewID(), UserID: uid, Side: "buy", Price: 100 * usdt, Qty: btc / 100, IdemKey: "same"}
+
+	first, replay, err := l.PlaceOrder(context.Background(), in)
+	require.NoError(t, err)
+	require.False(t, replay)
+
+	in.OrderID = ids.NewID() // a retried HTTP request gets a new id from the API 重试的请求会拿到新的订单号
+	second, replay, err := l.PlaceOrder(context.Background(), in)
+	require.NoError(t, err)
+	require.True(t, replay)
+	require.Equal(t, first, second)
+
+	require.Equal(t, 1, count(t, db, `SELECT COUNT(*) FROM journals WHERE type = 'hold'`))
+	require.Equal(t, 1, count(t, db, `SELECT COUNT(*) FROM orders`))
+	require.Equal(t, money.Quote(100*usdt, btc/100), bal(t, l, uid, "USDT").Held)
+}
+
+// TestPlaceOrderReplayDifferentBody (Review Focus 4): same key, different price → the original
+// order comes back unchanged and only the first hold exists. The key wins over the body.
+// 同一个键、不同价格 → 返回原订单不变，只有第一次的冻结。以键为准，不看请求体。
+func TestPlaceOrderReplayDifferentBody(t *testing.T) {
+	l, db := newLedger(t)
+	uid := newUser(t, l)
+	require.NoError(t, l.Faucet(context.Background(), uid, nowUTC()))
+	ctx := context.Background()
+
+	first, _, err := l.PlaceOrder(ctx, PlaceOrderInput{OrderID: ids.NewID(), UserID: uid, Side: "buy",
+		Price: 100 * usdt, Qty: btc / 100, IdemKey: "k"})
+	require.NoError(t, err)
+	second, replay, err := l.PlaceOrder(ctx, PlaceOrderInput{OrderID: ids.NewID(), UserID: uid, Side: "buy",
+		Price: 200 * usdt, Qty: btc / 10, IdemKey: "k"})
+	require.NoError(t, err)
+	require.True(t, replay)
+	require.Equal(t, first, second)
+	require.Equal(t, 100*usdt, second.Price)
+	require.Equal(t, money.Quote(100*usdt, btc/100), bal(t, l, uid, "USDT").Held, "only one hold")
+	require.Equal(t, 1, count(t, db, `SELECT COUNT(*) FROM orders`))
+}
+
+// TestPlaceOrderKeysAreNamespaced: two users using the same Idempotency-Key get two orders,
+// because the ledger stores order:<user_id>:<key> (TECH-SPEC §3.5).
+// 两个用户用同一个幂等键会得到两张单，因为账本存的是 order:<用户>:<键>。
+func TestPlaceOrderKeysAreNamespaced(t *testing.T) {
+	l, db := newLedger(t)
+	a, b := newUser(t, l), newUser(t, l)
+	require.NoError(t, l.Faucet(context.Background(), a, nowUTC()))
+	require.NoError(t, l.Faucet(context.Background(), b, nowUTC()))
+	place(t, l, a, "sell", 100*usdt, btc/100, "dup")
+	place(t, l, b, "sell", 100*usdt, btc/100, "dup")
+	require.Equal(t, 2, count(t, db, `SELECT COUNT(*) FROM orders`))
+}
+
+// TestPlaceOrderRollsBackOnInsufficient: not enough funds → ErrInsufficientFunds, and nothing is
+// left behind — no order row, no journal, no entries, no outbox — because it is one transaction.
+// 余额不足 → ErrInsufficientFunds，而且什么都不留下（没有订单、journal、分录、outbox），因为这是一个事务。
+func TestPlaceOrderRollsBackOnInsufficient(t *testing.T) {
+	l, db := newLedger(t)
+	uid := newUser(t, l)
+	fund(t, l, uid, 99, 0) // one micro-USDT short of a 100-micro order 比一张 100 微的单少 1
+	entries0 := count(t, db, `SELECT COUNT(*) FROM entries`)
+
+	_, _, err := l.PlaceOrder(context.Background(), PlaceOrderInput{OrderID: ids.NewID(), UserID: uid,
+		Side: "buy", Price: 1 * usdt, Qty: money.Lot, IdemKey: "poor"})
+	require.ErrorIs(t, err, ErrInsufficientFunds)
+
+	require.Equal(t, 0, count(t, db, `SELECT COUNT(*) FROM orders`))
+	require.Equal(t, 0, count(t, db, `SELECT COUNT(*) FROM journals WHERE idempotency_key = ?`,
+		fmt.Sprintf("order:%d:poor", uid)))
+	require.Equal(t, entries0, count(t, db, `SELECT COUNT(*) FROM entries`))
+	require.Equal(t, 0, count(t, db, `SELECT COUNT(*) FROM outbox`))
+	require.Equal(t, Balance{Asset: "USDT", Available: 99}, bal(t, l, uid, "USDT"))
+
+	// The key was not burned: a retry after topping up succeeds. 键没有被占用：补钱后重试能成功。
+	fund(t, l, uid, 1, 0)
+	place(t, l, uid, "buy", 1*usdt, money.Lot, "poor")
+}
+
+// TestOrderQueries: OrderByID hides other users' orders (ErrOrderNotFound), UserOrders("open")
+// returns new + partially_filled only, OpenOrders lists every user's open orders by id.
+// OrderByID 不返回别人的订单；UserOrders("open") 只返回 new 和 partially_filled；OpenOrders 按 id 列出所有人的挂单。
+func TestOrderQueries(t *testing.T) {
+	l, db := newLedger(t)
+	ctx := context.Background()
+	a, b := newUser(t, l), newUser(t, l)
+	require.NoError(t, l.Faucet(ctx, a, nowUTC()))
+	require.NoError(t, l.Faucet(ctx, b, nowUTC()))
+	o1 := place(t, l, a, "buy", 100*usdt, btc/100, "1")
+	o2 := place(t, l, a, "sell", 100*usdt, btc/100, "2")
+	o3 := place(t, l, b, "sell", 100*usdt, btc/100, "3")
+	_, err := db.Exec(`UPDATE orders SET status = 'filled' WHERE id = ?`, o2.ID)
+	require.NoError(t, err)
+
+	got, err := l.OrderByID(ctx, o1.ID, a)
+	require.NoError(t, err)
+	require.Equal(t, o1, got)
+	_, err = l.OrderByID(ctx, o1.ID, b)
+	require.ErrorIs(t, err, ErrOrderNotFound, "someone else's order looks like it doesn't exist")
+
+	open, err := l.UserOrders(ctx, a, "open")
+	require.NoError(t, err)
+	require.Len(t, open, 1)
+	require.Equal(t, o1.ID, open[0].ID)
+	all, err := l.UserOrders(ctx, a, "")
+	require.NoError(t, err)
+	require.Len(t, all, 2)
+
+	everyone, err := l.OpenOrders(ctx)
+	require.NoError(t, err)
+	require.Len(t, everyone, 2)
+	require.Equal(t, []int64{o1.ID, o3.ID}, []int64{everyone[0].ID, everyone[1].ID})
+}

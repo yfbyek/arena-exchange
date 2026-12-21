@@ -516,3 +516,20 @@ B 会**卡住**，在等 A 的行锁。A 一 `ROLLBACK`（或 `COMMIT`），B �
 | lock rows I'll change 锁住要改的行 | `SELECT … FOR UPDATE` in ascending id order |
 | pass user input 传用户输入 | `?` placeholders, never string concatenation |
 | error 1062 / 1213 / 1205 / 3819 | duplicate key / deadlock (retry tx) / lock wait timeout / CHECK failed |
+
+---
+
+## How our code does it 我们的代码怎么做
+
+Every idea in this chapter, mapped to the real file. Read them in this order before writing `ReleaseHold`.
+本章每个概念对应的真实代码。写 `ReleaseHold` 之前按这个顺序读。
+
+- **The 5 steps as helpers 五步变成四个函数** — [`internal/ledger/tx.go`](../../internal/ledger/tx.go): `insertJournal` (step 1, 1062 → `dup=true`), `lockAccounts` (`SELECT … FOR UPDATE`, ascending id, §8.4), `move` (steps 2–3 for one row), `writeOutbox` (step 5). Every operation is these four plus its business rows. 每个操作就是这四个函数加上自己的业务数据。
+- **Conditional UPDATE + RowsAffected 条件更新** — `move` in `tx.go`: `UPDATE balances … WHERE account_id = ? AND available >= ?`; 0 rows → `ErrInsufficientFunds`. It returns early when `delta == 0`, so an UPDATE by 0 never looks like "not enough funds" (§8.5). 金额为 0 直接跳过。
+- **Transaction + rollback 事务和回滚** — every public method does `tx, _ := l.db.BeginTx(…)` then `defer tx.Rollback()`; any `return err` undoes the journal too (`TestPlaceOrderRollsBackOnInsufficient`). 任何错误返回都会连 journal 一起撤销。
+- **Idempotency keys 幂等键** — [`faucet.go`](../../internal/ledger/faucet.go) `faucet:<uid>:<UTC date>`, [`orders.go`](../../internal/ledger/orders.go) `order:<uid>:<key>` (replay reads the original order through `journals.ref_id`), [`settle.go`](../../internal/ledger/settle.go) `trade:<id>`.
+- **Lock ordering 加锁顺序** — `SettleTrade` collects up to 5 account ids and calls `lockAccounts`, which sorts and de-duplicates; `TestReconCleanAfterBurst` runs 8 goroutines at once with no deadlock. 8 个 goroutine 并发也没有死锁。
+- **Left-to-right SET trap 从左到右赋值** — `fillOrder` in `settle.go`: `status = CASE …` is first, before `filled_qty = filled_qty + ?` (§9). `TestSettlePartial` fails if you swap them. 调换顺序这个测试就会失败。
+- **The three recon queries 三条对账查询** — [`recon.go`](../../internal/ledger/recon.go): `LEFT JOIN` + `SUM(CASE …)` + `HAVING` (§6), all inside one read-only REPEATABLE READ transaction so they see one snapshot (§8.3). CLI: `make recon` → [`cmd/recon/main.go`](../../cmd/recon/main.go). 三条查询在同一个快照里执行。
+- **Proof under concurrency 并发证明** — [`orders_test.go`](../../internal/ledger/orders_test.go) `TestConcurrentHolds`: 100 goroutines, money for 50 → exactly 50 succeed. 100 个并发，只够 50 张 → 恰好 50 张成功。
+- **Your turn 轮到你** — [`release.go`](../../internal/ledger/release.go): the hint block lists the steps; make the 7 `TestRelease*` tests in [`release_test.go`](../../internal/ledger/release_test.go) pass. 按提示写，让 7 个 `TestRelease*` 测试通过。
