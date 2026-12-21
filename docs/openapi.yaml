@@ -89,6 +89,7 @@ paths:
         "200": { description: Replay of an earlier request with the same key, content: { application/json: { schema: { $ref: "#/components/schemas/Order" } } } }
         "400": { description: "INVALID_REQUEST, MISSING_IDEMPOTENCY_KEY, INVALID_TICK, INVALID_LOT, OUT_OF_BOUNDS", $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "409": { description: "CLIENT_ORDER_ID_TAKEN — client_order_id already used by another order of yours", $ref: "#/components/responses/Error" }
         "422": { description: INSUFFICIENT_FUNDS, $ref: "#/components/responses/Error" }
         "503": { description: "BUSY — engine queue full; the hold was released and the order marked rejected", $ref: "#/components/responses/Error" }
     get:
@@ -201,7 +202,7 @@ components:
             code:
               type: string
               enum: [INVALID_REQUEST, MISSING_IDEMPOTENCY_KEY, INVALID_TICK, INVALID_LOT, OUT_OF_BOUNDS, UNAUTHORIZED,
-                     ORDER_NOT_FOUND, EMAIL_TAKEN, FAUCET_ALREADY_CLAIMED, ORDER_NOT_OPEN, INSUFFICIENT_FUNDS, BUSY,
+                     ORDER_NOT_FOUND, EMAIL_TAKEN, FAUCET_ALREADY_CLAIMED, ORDER_NOT_OPEN, CLIENT_ORDER_ID_TAKEN, INSUFFICIENT_FUNDS, BUSY,
                      TIMEOUT, INTERNAL]
             message: { type: string }
             request_id: { type: string }

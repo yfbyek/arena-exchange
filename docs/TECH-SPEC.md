@@ -351,7 +351,7 @@ IDs are returned as **strings** (int64 > 2^53 breaks JS). ID 用字符串返回�
 | `OUT_OF_BOUNDS` | 400 | price/qty ≤ 0 or above max 超出范围 |
 | `UNAUTHORIZED` | 401 | bad/missing API key 或 admin key |
 | `ORDER_NOT_FOUND` | 404 | not yours or doesn't exist 不存在或不是你的 |
-| `EMAIL_TAKEN` / `FAUCET_ALREADY_CLAIMED` / `ORDER_NOT_OPEN` | 409 | conflict 冲突 |
+| `EMAIL_TAKEN` / `FAUCET_ALREADY_CLAIMED` / `ORDER_NOT_OPEN` / `CLIENT_ORDER_ID_TAKEN` | 409 | conflict 冲突（`CLIENT_ORDER_ID_TAKEN`: same client_order_id with a different Idempotency-Key 同一 client_order_id 配了不同幂等键） |
 | `INSUFFICIENT_FUNDS` | 422 | not enough available 可用余额不足 |
 | `BUSY` | 503 | engine queue full, retry later (§8) 引擎队列满，稍后重试 |
 | `TIMEOUT` | 504 | engine/settler didn't answer in time (cancel 5s, book 2s) 超时 |

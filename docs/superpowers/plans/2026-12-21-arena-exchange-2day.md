@@ -263,7 +263,7 @@ Worktree `../arena-exchange-lane-d` from `main`. If O1/O2 aren't merged yet, cop
 ### Task D1: Settler
 
 **Files:** `internal/settler/settler.go`, `settler_test.go`.
-**Produces:** `type Ledger interface{ SettleTrade(context.Context, ledger.Trade) error; ReleaseHold(context.Context, ledger.Release) error }`; `func Run(ctx context.Context, events <-chan engine.Event, l Ledger, backoff func(attempt int) time.Duration)` — maps events to ledger calls in order; on error logs and retries the **same** event with backoff (cap 5s) until success or ctx done; after a `CancelledEvent` with non-nil Reply, sends `CancelResult{Err}` exactly once, only after ReleaseHold has succeeded (never once per retry).
+**Produces:** `type Ledger interface{ SettleTrade(context.Context, ledger.Trade) error; ReleaseHold(context.Context, ledger.Release) error }`; `func Run(ctx context.Context, events <-chan engine.Event, l Ledger, backoff func(attempt int) time.Duration)` — maps events to ledger calls in order; on error logs and retries the **same** event with backoff (cap 5s) until success or ctx done — never skip: from attempt 10 on, log at ERROR with `SETTLER_STUCK` + event + error each time (a ledger guard error means a bug; recon will also flag it; skipping would lose money); after a `CancelledEvent` with non-nil Reply, sends `CancelResult{Err}` exactly once, only after ReleaseHold has succeeded (never once per retry).
 - [ ] **Tests:** `TestSettlerRetriesInOrder` (fake ledger fails trade #1 twice; calls recorded = t1,t1,t1,c2), `TestSettlerRepliesCancel`, `TestSettlerStopsOnCtx`. FAIL → implement → PASS → commit.
 
 ### Task D2: Auth + middleware
