@@ -9,11 +9,14 @@ pnpm dev            # http://localhost:3000/trade (or `make web` from the repo r
 pnpm lint && pnpm build
 ```
 
-- `NEXT_PUBLIC_MOCK=1` (the default in `.env.development`) serves the API from the in-memory mock in
-  `lib/mock.ts`; `/trade?demo=1` resets the mock and pre-fills a user, a faucet claim, one buy and one sell.
-  `NEXT_PUBLIC_MOCK=1`（`.env.development` 的默认值）用 `lib/mock.ts` 的内存 mock 代替接口；`/trade?demo=1` 会重置
+- By default (`.env.development`: `NEXT_PUBLIC_MOCK=0`) the page calls the Go API through the `/api` rewrite in
+  `next.config.ts`. The rewrite target is `API_ORIGIN` (default `http://localhost:8080`), e.g.
+  `API_ORIGIN=http://localhost:18090 pnpm dev --port 3001` for an API on another port.
+  默认（`.env.development` 里 `NEXT_PUBLIC_MOCK=0`）经 `next.config.ts` 的 `/api` 代理调用 Go 接口。代理目标是
+  `API_ORIGIN`（默认 `http://localhost:8080`），接口在别的端口时比如 `API_ORIGIN=http://localhost:18090 pnpm dev --port 3001`。
+- `NEXT_PUBLIC_MOCK=1 pnpm dev` serves the API from the in-memory mock in `lib/mock.ts` (no Go or MySQL needed);
+  `/trade?demo=1` then resets the mock and pre-fills a user, a faucet claim, one buy and one sell.
+  `NEXT_PUBLIC_MOCK=1 pnpm dev` 用 `lib/mock.ts` 的内存 mock 代替接口（不需要 Go 和 MySQL）；这时 `/trade?demo=1` 会重置
   mock 并预置一个用户、一次领水、一张买单和一张卖单。
-- `NEXT_PUBLIC_MOCK=0 pnpm dev` calls the Go API on `:8080` through the `/api` rewrite in `next.config.ts`.
-  `NEXT_PUBLIC_MOCK=0 pnpm dev` 经 `next.config.ts` 的 `/api` 代理调用 `:8080` 上的 Go 接口。
 
 Walkthrough 讲解: `docs/learn/05-nextjs-react-query.md`.
