@@ -1,0 +1,17 @@
+# Local dependencies. Dev only: the root password is not a secret.
+# 本地依赖，仅开发用：root 密码不是机密。
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: arena
+    ports: ["3307:3306"]          # host 3306 is often taken by a local mysqld 本机 3306 常被占用
+    volumes: [mysql-data:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  mysql-data:

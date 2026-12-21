@@ -1,0 +1,7 @@
+.env
+bin/
+web/node_modules/
+web/.next/
+*.reference.go.txt
+.DS_Store
+coverage.out
