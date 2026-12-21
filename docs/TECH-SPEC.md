@@ -185,7 +185,7 @@ COMMIT
 |---|---|---|
 | PlaceOrder | `order:<user_id>:<Idempotency-Key header>` | the original order (200) 原订单 |
 | Faucet | `faucet:<user_id>:<YYYY-MM-DD UTC>` | `FAUCET_ALREADY_CLAIMED` (409) |
-| SettleTrade | `trade:<trade_id>` | nil (already settled) 已结算 |
+| SettleTrade | `trade:<trade_id>` | nil (already settled) if the stored trade has the same orders, qty and price; otherwise `ErrTradeMismatch` (the id was reused) 已结算返回 nil；订单、数量或价格不同则返回 `ErrTradeMismatch`（id 被重复使用） |
 | ReleaseHold | `release:<order_id>` | nil (already released) 已解冻 |
 
 Column widened to `VARCHAR(128)` (SPEC had 64; a UUID + prefix + user id can exceed it). 字段改成 128 长。
@@ -194,15 +194,21 @@ Column widened to `VARCHAR(128)` (SPEC had 64; a UUID + prefix + user id can exc
 
 - Step 2's conditional `UPDATE … WHERE available >= ?` takes a **row lock** and checks in one atomic statement — two concurrent holds can't both pass. 条件更新加行锁并在同一条语句里检查，两个并发冻结不可能都通过。
 - `SettleTrade` touches up to 5 account rows. It locks them first with `SELECT … FOR UPDATE` **in ascending account_id order**. If every transaction locks in the same order, no two can wait on each other → no deadlock. 结算最多动 5 行，先按 account_id 从小到大加锁。所有事务按同一顺序加锁，就不会互相等待，不会死锁。
+- `SettleTrade` then locks its two order rows (`SELECT … FROM orders WHERE id IN (?,?) ORDER BY id FOR UPDATE`) and checks the engine's trade against them: sides, users, `BuyLimitPrice` == buy order price, both open, sell price ≤ price ≤ buy price, tick/lot, qty ≤ what is left, maker/taker are the two orders. Any difference → `ErrTradeMismatch`, nothing moves; `held_used` uses the buy price read from MySQL. Lock order is always **accounts first, then orders** (ReleaseHold does the same), so a cancel and a fill of one order can't deadlock. 结算接着锁两张订单，把引擎的成交逐项和库里核对，不一致 → `ErrTradeMismatch`，不动钱；`held_used` 用库里的买单价格。加锁顺序永远是先账户后订单（解冻也一样），撤单和成交不会死锁。
+- If `PlaceOrder`'s transaction still fails with a deadlock (MySQL 1213; InnoDB already rolled it back), the whole transaction is retried **once** (`retryOnDeadlock`). 下单事务如果还是死锁（1213，InnoDB 已回滚），整个事务重试一次。
 - Isolation: MySQL default REPEATABLE READ is fine because we lock what we change. 默认隔离级别够用，因为要改的行都锁了。
 
 ### 3.7 Reconciliation 对账
 
 `ledger.Reconcile()` (CLI `make recon`, HTTP `GET /v1/admin/reconciliation`):
-1. For every account: `Σ entries(bucket=available) == balances.available` and same for `held`. 每个账户：分录合计等于余额。
+1. For every account: `Σ entries(bucket=available) == balances.available` and same for `held`, counting only entries whose `asset` is the account's asset (`JOIN … ON e.account_id = a.id AND e.asset = a.asset`). 每个账户：同资产的分录合计等于余额。
 2. For every asset: `Σ all entries == 0`. 每种资产：所有分录合计为零。
 3. Every `held` equals what open orders should hold (Σ remaining hold of open orders per account). 冻结额等于该账户所有挂单应冻结的合计。
+4. Every entry points at an account that exists, and its `asset` equals that account's asset. 每条分录指向的账户都存在，且资产和账户一致。
+5. For every journal and asset: `Σ entries == 0` — each operation balances on its own, so two bad journals can't cancel out inside check 2. 每条 journal 的每种资产分录合计为零，两条坏 journal 不能在第 2 条的总数里互相抵消。
+
 Check 3 maps order side to asset: buy orders hold USDT, sell orders hold BTC (valid because there is one pair). 第 3 条按方向对应资产：买单冻结 USDT，卖单冻结 BTC（只有一个交易对所以成立）。
+All five queries run in one read-only REPEATABLE READ transaction, so they see one snapshot. 五条查询在同一个只读快照里执行。
 
 Result: `{ "ok": true }` or `{ "ok": false, "mismatches": [...] }`.
 
@@ -279,7 +285,9 @@ crosses: buy crosses if taker.Price >= ask.Price; sell if taker.Price <= bid.Pri
 
 ### 5.4 Restart recovery 重启恢复
 On startup, before HTTP opens: load `orders WHERE status IN ('new','partially_filled') ORDER BY id`, `rest()` each with `Remaining = qty − filled_qty`. No matching during load (they were already non-crossing).
+Also call `ids.EnsureAbove(ledger.MaxID())` first, so new order and trade IDs are always above every stored one even if the clock went backwards. A PRIMARY-key clash in `PlaceOrder` is a real error, not `CLIENT_ORDER_ID_TAKEN`.
 启动时、开放接口之前，从库里按订单号加载未完成的订单放回订单簿。加载时不撮合，因为它们本来就不交叉。
+还要先调 `ids.EnsureAbove(ledger.MaxID())`，即使时钟回拨，新的订单号和成交号也一定比库里的都大。`PlaceOrder` 撞主键是真正的错误，不是 `CLIENT_ORDER_ID_TAKEN`。
 
 **Why 为什么**
 - **Single writer 单一写者：** one goroutine owns the book → no mutex, no data race, deterministic. Same idea as LMAX. 一个 goroutine 独占订单簿，不用锁，没有数据竞争，结果确定。
@@ -313,7 +321,7 @@ new ──fill──► partially_filled ──fill──► filled
  │                 │
  └──cancel / STP───┴──► cancelled
 ```
-SettleTrade updates status with `CASE WHEN status='cancelled' THEN 'cancelled' …` so a late fill never "un-cancels". 结算时如果已撤单，状态保持 cancelled。
+SettleTrade locks both order rows and refuses a fill for an order that is not open with `TRADE_MISMATCH` (no money moves); its `CASE WHEN status='cancelled' THEN 'cancelled' …` stays as a last safety net so a late fill never "un-cancels". 结算先锁住两张订单，订单不是挂单状态就以 `TRADE_MISMATCH` 拒绝（不动钱）；`CASE` 保持 cancelled 只是最后一道保险。
 
 **Why the single event channel 为什么只用一条事件通道：** if cancel and trades travelled separately, a cancel could release funds before an earlier trade consumed them → stuck or double-spent holds. One ordered channel = the settler sees events exactly in the order the engine produced them.
 如果撤单和成交走两条通道，撤单可能比前面的成交先结算，冻结金额就会算错。一条有序通道保证结算看到的顺序和引擎产生的顺序完全一致。
@@ -345,7 +353,7 @@ IDs are returned as **strings** (int64 > 2^53 breaks JS). ID 用字符串返回�
 
 | Code | HTTP | When 何时 |
 |---|---|---|
-| `INVALID_REQUEST` | 400 | bad JSON / missing field 格式错或缺字段 |
+| `INVALID_REQUEST` | 400 | bad JSON / missing field / bad side / Idempotency-Key or client_order_id over 64 bytes (ledger: `ErrInvalidOrder`) 格式错、缺字段、方向不对、幂等键或 client_order_id 超过 64 字节 |
 | `MISSING_IDEMPOTENCY_KEY` | 400 | header missing 缺幂等键 |
 | `INVALID_TICK` / `INVALID_LOT` | 400 | not a multiple of tick/lot 不是档位或手数的整数倍 |
 | `OUT_OF_BOUNDS` | 400 | price/qty ≤ 0 or above max 超出范围 |
@@ -444,6 +452,6 @@ Ledger/API tests truncate tables between tests and skip with a clear message if 
 4. **"Where does money come from in double-entry?" 复式记账里钱从哪来？** — the genesis account (§3.1).
 5. **"Why no locks in the matching engine?" 撮合引擎为什么不用锁？** — single-writer goroutine (§5).
 6. **"What if it crashes mid-trade?" 成交到一半崩了怎么办？** — §9 table; DB is the source of truth; WAL is the next step. 看第 9 节；数据库是唯一可信来源；WAL 是下一步。
-7. **"How do you know the books balance?" 怎么知道账是平的？** — recon's three checks (§3.7), run after every test. 对账的三项检查，每次测试后都跑。
+7. **"How do you know the books balance?" 怎么知道账是平的？** — recon's five checks (§3.7), run after every test. 对账的五项检查，每次测试后都跑。
 8. **"How do you avoid deadlocks?" 怎么避免死锁？** — lock rows in ascending account_id (§3.6). 按 account_id 从小到大加锁。
 9. **"Why one process, not microservices?" 为什么不拆微服务？** — §1 Why; show the SPEC diagram as the evolution path. 看第 1 节；SPEC 里的架构图就是以后的演进方向。

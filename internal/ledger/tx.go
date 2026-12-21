@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -196,4 +197,54 @@ func writeOutbox(ctx context.Context, tx *sql.Tx, typ string, key string, payloa
 func isDuplicate(err error) bool {
 	var me *mysql.MySQLError
 	return errors.As(err, &me) && me.Number == 1062
+}
+
+// duplicateKeyName returns the name of the UNIQUE index a MySQL 1062 error hit, e.g. "uq_client" or
+// "PRIMARY", so callers can tell which rule was broken. MySQL 8 writes the message as
+// "Duplicate entry '<value>' for key '<table>.<index>'" (older versions leave out "<table>.").
+// We search from the END: the value part is user input (a client_order_id can contain
+// " for key '"), the index name is always last. ok is false if err is not a 1062.
+//
+// duplicateKeyName 返回 MySQL 1062 错误撞上的唯一索引名，比如 "uq_client" 或 "PRIMARY"，让调用方知道违反了哪条规则。
+// MySQL 8 的消息格式是 "Duplicate entry '<值>' for key '<表>.<索引>'"（老版本没有 "<表>." 前缀）。
+// 从末尾往前找：值来自用户输入（client_order_id 里可能就有 " for key '"），索引名永远在最后。err 不是 1062 时 ok 为 false。
+func duplicateKeyName(err error) (name string, ok bool) {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) || me.Number != 1062 {
+		return "", false
+	}
+	const marker = " for key '"
+	i := strings.LastIndex(me.Message, marker)
+	if i < 0 {
+		return "", true // unexpected format: a duplicate, but we can't say which key 格式意外：是重复，但不知道哪个键
+	}
+	name = strings.TrimSuffix(me.Message[i+len(marker):], "'")
+	if dot := strings.LastIndex(name, "."); dot >= 0 {
+		name = name[dot+1:] // drop the "<table>." prefix 去掉 "<表>." 前缀
+	}
+	return name, true
+}
+
+// isDeadlock reports whether err is MySQL error 1213: InnoDB found a lock cycle and rolled this
+// transaction back as the victim. isDeadlock 判断 err 是否是 MySQL 1213：InnoDB 发现锁成环，把本事务当成牺牲者回滚了。
+func isDeadlock(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == 1213
+}
+
+// retryOnDeadlock runs fn (one whole transaction) and, if it failed with a deadlock, runs it once
+// more. After a 1213 MySQL has already rolled the transaction back, so nothing is half-done and a
+// fresh attempt is safe; usually the other transaction has finished by then. Only one retry: if it
+// deadlocks again, something keeps colliding and the caller should see the error, not a loop.
+// fn must start its own transaction each time it is called.
+//
+// retryOnDeadlock 执行 fn（一个完整事务），如果因为死锁失败，就再执行一次。收到 1213 时 MySQL 已经回滚了整个事务，
+// 没有做到一半的东西，重来是安全的；通常另一个事务这时已经结束。只重试一次：再死锁说明一直在冲突，
+// 应该让调用方看到错误，而不是一直循环。fn 每次被调用都必须自己开新事务。
+func retryOnDeadlock(fn func() error) error {
+	err := fn()
+	if isDeadlock(err) {
+		err = fn()
+	}
+	return err
 }

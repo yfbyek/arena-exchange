@@ -2,10 +2,12 @@ package ledger
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/yfbyek/arena-exchange/internal/ids"
+	"github.com/yfbyek/arena-exchange/pkg/money"
 )
 
 // tradeBetween builds the Trade the engine would emit when buy and sell match for qty.
@@ -112,6 +114,38 @@ func TestSettleIdempotent(t *testing.T) {
 	require.Equal(t, btc/2, order(t, l, buy).FilledQty)
 }
 
+// TestSettleReplayDifferentTrade: trade:<id> is the idempotency key, so a repeat with the SAME
+// numbers is a safe no-op (nil). A repeat with different orders, qty or price under the same id
+// is not a retry — it means the engine reused an id — so it must be ErrTradeMismatch, not a silent
+// nil that would hide a fill that never got settled.
+// trade:<id> 是幂等键，所以数字完全相同的重复是安全的空操作（nil）。同一个 id 但订单、数量或价格不同就不是重试，
+// 而是引擎重复用了 id，必须返回 ErrTradeMismatch，不能悄悄返回 nil，否则会藏起一笔永远没结算的成交。
+func TestSettleReplayDifferentTrade(t *testing.T) {
+	l, db := newLedger(t)
+	alice, bob, buy, sell := workedExample(t, l)
+	ctx := context.Background()
+	tr := tradeBetween(buy, sell, false, btc/4)
+	require.NoError(t, l.SettleTrade(ctx, tr))
+	require.NoError(t, l.SettleTrade(ctx, tr), "same numbers: plain retry")
+	before := snapshot(t, l, db, alice, bob)
+
+	cases := map[string]func(tr *Trade){
+		"qty":        func(tr *Trade) { tr.Qty = btc / 8 },
+		"price":      func(tr *Trade) { tr.Price += money.Tick },
+		"buy order":  func(tr *Trade) { tr.BuyOrderID = ids.NewID() },
+		"sell order": func(tr *Trade) { tr.SellOrderID = ids.NewID() },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			again := tr
+			mutate(&again)
+			require.ErrorIs(t, l.SettleTrade(ctx, again), ErrTradeMismatch)
+		})
+	}
+	require.Equal(t, before, snapshot(t, l, db, alice, bob))
+	require.Equal(t, 1, count(t, db, `SELECT COUNT(*) FROM trades`))
+}
+
 // TestSettlePartial: two fills of 0.25 → partially_filled, then filled. This also guards the
 // left-to-right trap: if `filled_qty = filled_qty + ?` ran before the status CASE, the first fill
 // would already see 0.25 + 0.25 = qty and wrongly say "filled".
@@ -141,21 +175,90 @@ func TestSettlePartial(t *testing.T) {
 	requireEntriesSumZero(t, db)
 }
 
-// TestSettleKeepsCancelled: a fill that arrives for an order already marked cancelled updates the
-// quantities but never "un-cancels" it (status CASE keeps 'cancelled', TECH-SPEC §6.3).
-// 已标成 cancelled 的订单再收到成交：数量照常更新，但状态绝不会「取消撤单」（CASE 保持 cancelled）。
-func TestSettleKeepsCancelled(t *testing.T) {
+// moneySnapshot captures every balance a settlement could touch, so a rejected trade can be
+// checked to have moved nothing. moneySnapshot 记下结算可能动到的所有余额，用来确认被拒的成交一分钱都没动。
+type moneySnapshot struct {
+	aliceUSDT, aliceBTC, bobUSDT, bobBTC Balance
+	fee                                  int64
+}
+
+func snapshot(t *testing.T, l *Ledger, db *sql.DB, alice, bob int64) moneySnapshot {
+	t.Helper()
+	return moneySnapshot{bal(t, l, alice, "USDT"), bal(t, l, alice, "BTC"),
+		bal(t, l, bob, "USDT"), bal(t, l, bob, "BTC"), sysAvailable(t, db, AccountFeeUSDT)}
+}
+
+// TestSettleRejectsMismatch: SettleTrade must not trust the engine's Trade fields. Every field that
+// disagrees with the stored orders (or breaks the tick/lot rules) → ErrTradeMismatch, and no money,
+// trade row or order row changes. The first two cases are the dangerous ones: with the old code a
+// lower BuyLimitPrice left part of the buyer's hold stuck, a higher one took money from elsewhere.
+// SettleTrade 不能相信引擎传来的 Trade 字段。任何一个字段和库里的订单对不上（或者不符合价格档位/手数规则）
+// → ErrTradeMismatch，钱、成交记录、订单都不变。前两种最危险：旧代码里 BuyLimitPrice 偏低会让买方一部分冻结永远卡住，
+// 偏高会从别处多扣钱。
+func TestSettleRejectsMismatch(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(tr *Trade, alice, bob int64, buy, sell Order)
+	}{
+		{"buy limit lower than order price", func(tr *Trade, _, _ int64, _, _ Order) { tr.BuyLimitPrice -= money.Tick }},
+		{"buy limit higher than order price", func(tr *Trade, _, _ int64, _, _ Order) { tr.BuyLimitPrice += money.Tick }},
+		{"wrong buyer", func(tr *Trade, _, bob int64, _, _ Order) { tr.BuyerUserID = bob }},
+		{"wrong seller", func(tr *Trade, alice, _ int64, _, _ Order) { tr.SellerUserID = alice }},
+		{"sides swapped", func(tr *Trade, _, _ int64, buy, sell Order) {
+			tr.BuyOrderID, tr.SellOrderID = sell.ID, buy.ID
+		}},
+		{"unknown order", func(tr *Trade, _, _ int64, _, _ Order) { tr.SellOrderID = ids.NewID() }},
+		{"maker is not one of the orders", func(tr *Trade, _, _ int64, _, _ Order) { tr.MakerOrderID = ids.NewID() }},
+		{"sub-lot qty", func(tr *Trade, _, _ int64, _, _ Order) { tr.Qty-- }},
+		{"zero qty", func(tr *Trade, _, _ int64, _, _ Order) { tr.Qty = 0 }},
+		{"qty above what is left", func(tr *Trade, _, _ int64, _, _ Order) { tr.Qty = btc }},
+		{"price below sell limit", func(tr *Trade, _, _ int64, _, sell Order) { tr.Price = sell.Price - money.Tick }},
+		{"price above buy limit", func(tr *Trade, _, _ int64, buy, _ Order) { tr.Price = buy.Price + money.Tick }},
+		{"price off tick", func(tr *Trade, _, _ int64, _, _ Order) { tr.Price++ }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l, db := newLedger(t)
+			alice, bob, buy, sell := workedExample(t, l)
+			before := snapshot(t, l, db, alice, bob)
+			tr := tradeBetween(buy, sell, false, btc/2)
+			c.mutate(&tr, alice, bob, buy, sell)
+
+			err := l.SettleTrade(context.Background(), tr)
+			require.ErrorIs(t, err, ErrTradeMismatch)
+
+			require.Equal(t, before, snapshot(t, l, db, alice, bob), "no money may move")
+			require.Equal(t, 0, count(t, db, `SELECT COUNT(*) FROM trades`))
+			require.Equal(t, 0, count(t, db, `SELECT COUNT(*) FROM journals WHERE type = 'trade'`))
+			require.Equal(t, buy, order(t, l, buy))
+			require.Equal(t, sell, order(t, l, sell))
+		})
+	}
+}
+
+// TestSettleRejectsFillOnCancelledOrder: once an order is cancelled (ReleaseHold gave its hold
+// back), a fill for it must be refused with ErrTradeMismatch: there is no hold left to pay from.
+// Nothing moves and the order stays cancelled. In real life the single event channel (TECH-SPEC §5)
+// makes this impossible; the check makes it impossible even if that ordering is ever broken.
+// 订单撤销后（ReleaseHold 已经把冻结退回），再来一笔它的成交必须以 ErrTradeMismatch 拒绝：已经没有冻结可以付款。
+// 什么都不动，订单保持 cancelled。正常情况下单一事件通道（技术方案 §5）保证不会发生；这项检查保证即使顺序被破坏也不会出错。
+func TestSettleRejectsFillOnCancelledOrder(t *testing.T) {
 	l, db := newLedger(t)
-	_, _, buy, sell := workedExample(t, l)
-	_, err := db.Exec(`UPDATE orders SET status = 'cancelled' WHERE id = ?`, buy.ID)
-	require.NoError(t, err)
+	alice, bob, buy, sell := workedExample(t, l)
+	ctx := context.Background()
+	require.NoError(t, l.ReleaseHold(ctx, releaseOf(buy, "user")))
+	before := snapshot(t, l, db, alice, bob)
 
-	require.NoError(t, l.SettleTrade(context.Background(), tradeBetween(buy, sell, false, btc/2)))
+	err := l.SettleTrade(ctx, tradeBetween(buy, sell, false, btc/2))
+	require.ErrorIs(t, err, ErrTradeMismatch)
 
+	require.Equal(t, before, snapshot(t, l, db, alice, bob), "no money may move")
 	b := order(t, l, buy)
 	require.Equal(t, StatusCancelled, b.Status)
-	require.Equal(t, btc/2, b.FilledQty)
-	require.Equal(t, StatusFilled, order(t, l, sell).Status)
+	require.Zero(t, b.FilledQty)
+	require.Equal(t, StatusNew, order(t, l, sell).Status)
+	require.Equal(t, 0, count(t, db, `SELECT COUNT(*) FROM trades`))
+	requireReconOK(t, l)
 }
 
 // TestUserTrades: each side sees the trade from its own point of view; only the seller pays a fee.

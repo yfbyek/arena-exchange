@@ -46,10 +46,10 @@ func totals(t *testing.T, db *sql.DB) map[string]int64 {
 
 // TestReconCleanAfterBurst (TECH-SPEC §12): 100 fauceted users, 1,000 random crossing order pairs
 // placed and settled by 8 goroutines at once. Afterwards the system totals are unchanged and all
-// three recon checks pass. Many orders stay partially filled, so check 3 (held == open orders'
+// five recon checks pass. Many orders stay partially filled, so check 3 (held == open orders'
 // held_remaining) is exercised with real leftovers.
 // 100 个领过水的用户，8 个 goroutine 同时下 1,000 对能成交的随机买卖单并结算。结束后系统总额不变，
-// 三项对账全部通过。很多订单停在部分成交，所以第 3 项（冻结 == 挂单剩余冻结）是用真实的剩余量检验的。
+// 五项对账全部通过。很多订单停在部分成交，所以第 3 项（冻结 == 挂单剩余冻结）是用真实的剩余量检验的。
 func TestReconCleanAfterBurst(t *testing.T) {
 	if testing.Short() {
 		t.Skip("burst test skipped in -short mode")
@@ -187,4 +187,63 @@ func anyContains(ss []string, sub string) bool {
 		}
 	}
 	return false
+}
+
+// tamperJournal inserts a fresh journal (id > 1, so testdb.Reset cleans it up) with raw entries
+// rows, bypassing move. Each entry is {account_id, asset, amount}, all in bucket available.
+// tamperJournal 绕过 move，插入一条新 journal（id > 1，testdb.Reset 会清掉）和几条原始分录。
+// 每条分录是 {account_id, asset, amount}，都记在 available 桶。
+func tamperJournal(t *testing.T, db *sql.DB, entries ...[3]any) int64 {
+	t.Helper()
+	res, err := db.Exec(`INSERT INTO journals (type, ref_type, ref_id, created_at) VALUES ('adjust', 'test', 'tamper', NOW(6))`)
+	require.NoError(t, err)
+	jid, err := res.LastInsertId()
+	require.NoError(t, err)
+	for _, e := range entries {
+		_, err := db.Exec(`INSERT INTO entries (journal_id, account_id, asset, amount, bucket) VALUES (?, ?, ?, ?, 'available')`,
+			jid, e[0], e[1], e[2])
+		require.NoError(t, err)
+	}
+	return jid
+}
+
+// TestReconDetectsWrongAssetAndOrphanEntries (check 4): an entry labelled BTC on the USDT fee
+// account, and an entry pointing at an account that does not exist. Both journals balance per
+// asset and the balances are adjusted to match the entries of the right asset, so checks 1–3
+// see nothing; only check 4 can catch them.
+// 第 4 项：一条记在 USDT 手续费账户上、资产却写成 BTC 的分录，以及一条指向不存在账户的分录。
+// 两条 journal 按资产都平衡，余额也按正确资产的分录调好了，所以第 1–3 项看不出来，只有第 4 项能发现。
+func TestReconDetectsWrongAssetAndOrphanEntries(t *testing.T) {
+	l, db := newLedger(t)
+	tamperJournal(t, db, [3]any{AccountFeeUSDT, "BTC", 7}, [3]any{AccountFaucetBTC, "BTC", -7})
+	tamperJournal(t, db, [3]any{999_999, "USDT", 3}, [3]any{AccountFaucetUSDT, "USDT", -3})
+	_, err := db.Exec(`UPDATE balances SET available = available - 7 WHERE account_id = ?`, AccountFaucetBTC)
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE balances SET available = available - 3 WHERE account_id = ?`, AccountFaucetUSDT)
+	require.NoError(t, err)
+
+	rep, err := l.Reconcile(context.Background())
+	require.NoError(t, err)
+	require.False(t, rep.OK)
+	require.True(t, anyContains(rep.Mismatches, fmt.Sprintf("asset BTC but account %d is USDT", AccountFeeUSDT)), "%v", rep.Mismatches)
+	require.True(t, anyContains(rep.Mismatches, "account 999999 does not exist"), "%v", rep.Mismatches)
+	require.Len(t, rep.Mismatches, 2, "checks 1–3 and 5 must stay quiet: %v", rep.Mismatches)
+}
+
+// TestReconDetectsUnbalancedJournal (check 5): two journals that are each off by 7 USDT but cancel
+// out. The per-asset total is still 0 and the account's balance is unchanged, so only the
+// per-journal check sees that each journal on its own created or destroyed money.
+// 第 5 项：两条 journal 各差 7 USDT，但互相抵消。按资产的总和仍是 0，账户余额也没变，
+// 只有按 journal 的检查能看出每一条自己凭空产生或消灭了钱。
+func TestReconDetectsUnbalancedJournal(t *testing.T) {
+	l, db := newLedger(t)
+	j1 := tamperJournal(t, db, [3]any{AccountFeeUSDT, "USDT", 7})
+	j2 := tamperJournal(t, db, [3]any{AccountFeeUSDT, "USDT", -7})
+
+	rep, err := l.Reconcile(context.Background())
+	require.NoError(t, err)
+	require.False(t, rep.OK)
+	require.True(t, anyContains(rep.Mismatches, fmt.Sprintf("journal %d: USDT entries sum to 7", j1)), "%v", rep.Mismatches)
+	require.True(t, anyContains(rep.Mismatches, fmt.Sprintf("journal %d: USDT entries sum to -7", j2)), "%v", rep.Mismatches)
+	require.Len(t, rep.Mismatches, 2, "%v", rep.Mismatches)
 }

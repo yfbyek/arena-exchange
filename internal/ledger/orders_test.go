@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -207,4 +208,143 @@ func TestOrderQueries(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, everyone, 2)
 	require.Equal(t, []int64{o1.ID, o3.ID}, []int64{everyone[0].ID, everyone[1].ID})
+}
+
+// TestPlaceOrderValidates: the ledger re-checks its input even though the API already did (defence
+// in depth). Bad price/qty → the money.Err* error; bad side or key → ErrInvalidOrder. Either way
+// nothing is written: no journal, no order, no hold.
+// 账本会再检查一遍输入（纵深防御），即使接口已经查过。价格/数量不对 → money.Err*；方向或键不对 → ErrInvalidOrder。
+// 无论哪种都不写任何东西：没有 journal、订单和冻结。
+func TestPlaceOrderValidates(t *testing.T) {
+	l, db := newLedger(t)
+	uid := newUser(t, l)
+	require.NoError(t, l.Faucet(context.Background(), uid, nowUTC()))
+	journals0 := count(t, db, `SELECT COUNT(*) FROM journals`)
+	good := PlaceOrderInput{UserID: uid, Side: "buy", Price: 100 * usdt, Qty: money.Lot, IdemKey: "k"}
+
+	cases := []struct {
+		name   string
+		mutate func(in *PlaceOrderInput)
+		want   error
+	}{
+		{"1-sat buy", func(in *PlaceOrderInput) { in.Qty = 1 }, money.ErrInvalidLot},
+		{"zero qty", func(in *PlaceOrderInput) { in.Qty = 0 }, money.ErrOutOfBounds},
+		{"qty over max", func(in *PlaceOrderInput) { in.Qty = money.MaxQty + money.Lot }, money.ErrOutOfBounds},
+		{"price off tick", func(in *PlaceOrderInput) { in.Price++ }, money.ErrInvalidTick},
+		{"zero price", func(in *PlaceOrderInput) { in.Price = 0 }, money.ErrOutOfBounds},
+		{"bad side", func(in *PlaceOrderInput) { in.Side = "BUY" }, ErrInvalidOrder},
+		{"empty key", func(in *PlaceOrderInput) { in.IdemKey = "" }, ErrInvalidOrder},
+		{"65-char key", func(in *PlaceOrderInput) { in.IdemKey = strings.Repeat("k", 65) }, ErrInvalidOrder},
+		{"65-char client order id", func(in *PlaceOrderInput) { in.ClientOrderID = strings.Repeat("c", 65) }, ErrInvalidOrder},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := good
+			in.OrderID = ids.NewID()
+			c.mutate(&in)
+			_, _, err := l.PlaceOrder(context.Background(), in)
+			require.ErrorIs(t, err, c.want)
+		})
+	}
+	require.Equal(t, journals0, count(t, db, `SELECT COUNT(*) FROM journals`), "nothing written")
+	require.Equal(t, 0, count(t, db, `SELECT COUNT(*) FROM orders`))
+	require.Zero(t, bal(t, l, uid, "USDT").Held)
+
+	// The limits are inclusive: a 64-char key is fine. 上限包含边界：64 个字符的键可以用。
+	in := good
+	in.OrderID, in.IdemKey = ids.NewID(), strings.Repeat("k", 64)
+	_, _, err := l.PlaceOrder(context.Background(), in)
+	require.NoError(t, err)
+}
+
+// TestPlaceOrderDuplicateOrderID: a second order with an id that is already stored (different
+// Idempotency-Key, no client_order_id) hits orders' PRIMARY key. That is an id-generator bug, not
+// the client's fault, so it must come back as a real error — not ErrClientOrderIDTaken — and leave
+// nothing behind.
+// 第二张单用了库里已有的订单号（幂等键不同、没有 client_order_id），撞的是 orders 的主键。
+// 这是 ID 生成器的 bug，不是客户端的错，所以必须返回真正的错误而不是 ErrClientOrderIDTaken，并且什么都不留下。
+func TestPlaceOrderDuplicateOrderID(t *testing.T) {
+	l, db := newLedger(t)
+	uid := newUser(t, l)
+	require.NoError(t, l.Faucet(context.Background(), uid, nowUTC()))
+	first := place(t, l, uid, "buy", 100*usdt, btc/100, "a")
+
+	_, _, err := l.PlaceOrder(context.Background(), PlaceOrderInput{OrderID: first.ID, UserID: uid,
+		Side: "buy", Price: 100 * usdt, Qty: btc / 100, IdemKey: "b"})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrClientOrderIDTaken)
+	require.Equal(t, 1, count(t, db, `SELECT COUNT(*) FROM orders`))
+	require.Equal(t, first.HeldRemaining, bal(t, l, uid, "USDT").Held, "the second hold rolled back")
+}
+
+// TestMaxID: MaxID is 0 on an empty exchange and otherwise the largest id over orders AND trades,
+// whichever table holds it. ids.EnsureAbove(MaxID) at startup then keeps new ids above both.
+// 空交易所的 MaxID 是 0；否则是 orders 和 trades 两张表里最大的 id，不管在哪张表。
+// 启动时调 ids.EnsureAbove(MaxID)，新 id 就一定比两张表里的都大。
+func TestMaxID(t *testing.T) {
+	l, _ := newLedger(t)
+	ctx := context.Background()
+	got, err := l.MaxID(ctx)
+	require.NoError(t, err)
+	require.Zero(t, got)
+
+	_, _, buy, sell := workedExample(t, l)
+	tr := tradeBetween(buy, sell, false, btc/2) // trade id minted after both orders 成交号在两张单之后生成
+	require.NoError(t, l.SettleTrade(ctx, tr))
+	got, err = l.MaxID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, tr.ID, got, "largest id is in trades")
+
+	uid := newUser(t, l)
+	fund(t, l, uid, 0, btc)
+	big := tr.ID + 1_000_000
+	_, _, err = l.PlaceOrder(ctx, PlaceOrderInput{OrderID: big, UserID: uid, Side: "sell",
+		Price: 100 * usdt, Qty: btc / 100, IdemKey: "big"})
+	require.NoError(t, err)
+	got, err = l.MaxID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, big, got, "largest id is in orders")
+}
+
+// TestPlaceOrderClientOrderIDTaken: UNIQUE (user_id, client_order_id). The same client_order_id
+// under a different Idempotency-Key → ErrClientOrderIDTaken and the second hold rolls back; the
+// same key just replays; another user may use the same client_order_id. The id here even contains
+// " for key 'PRIMARY'", to prove duplicateKeyName reads the real index name from the end of the
+// MySQL message, not from the user's value.
+// 唯一键 (user_id, client_order_id)。同一个 client_order_id 配不同幂等键 → ErrClientOrderIDTaken，第二次冻结回滚；
+// 同一个幂等键只是重放；别的用户可以用同一个 client_order_id。这里的 id 里甚至带着 " for key 'PRIMARY'"，
+// 证明 duplicateKeyName 是从 MySQL 消息末尾读真正的索引名，而不是读用户的值。
+func TestPlaceOrderClientOrderIDTaken(t *testing.T) {
+	l, db := newLedger(t)
+	ctx := context.Background()
+	a, b := newUser(t, l), newUser(t, l)
+	require.NoError(t, l.Faucet(ctx, a, nowUTC()))
+	require.NoError(t, l.Faucet(ctx, b, nowUTC()))
+	clientID := "c1' for key 'PRIMARY'"
+	in := PlaceOrderInput{OrderID: ids.NewID(), UserID: a, Side: "buy", Price: 100 * usdt, Qty: btc / 100,
+		ClientOrderID: clientID, IdemKey: "first"}
+	first, _, err := l.PlaceOrder(ctx, in)
+	require.NoError(t, err)
+	require.Equal(t, clientID, first.ClientOrderID)
+
+	again := in
+	again.OrderID, again.IdemKey = ids.NewID(), "second"
+	_, _, err = l.PlaceOrder(ctx, again)
+	require.ErrorIs(t, err, ErrClientOrderIDTaken)
+	require.Equal(t, first.HeldRemaining, bal(t, l, a, "USDT").Held, "the second hold rolled back")
+	require.Equal(t, 0, count(t, db, `SELECT COUNT(*) FROM journals WHERE idempotency_key = ?`,
+		fmt.Sprintf("order:%d:second", a)), "key not burned")
+
+	replayIn := in
+	replayIn.OrderID = ids.NewID()
+	replayed, replay, err := l.PlaceOrder(ctx, replayIn)
+	require.NoError(t, err)
+	require.True(t, replay, "same Idempotency-Key is a replay, not a clash")
+	require.Equal(t, first, replayed)
+
+	other := in
+	other.OrderID, other.UserID = ids.NewID(), b
+	_, _, err = l.PlaceOrder(ctx, other)
+	require.NoError(t, err, "client_order_id is unique per user only")
+	require.Equal(t, 2, count(t, db, `SELECT COUNT(*) FROM orders`))
 }
