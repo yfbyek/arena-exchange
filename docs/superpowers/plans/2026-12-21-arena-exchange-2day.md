@@ -282,7 +282,7 @@ Worktree `../arena-exchange-lane-d` from `main`. If O1/O2 aren't merged yet, cop
 
 **Files:** `cmd/exchange/main.go`, `scripts/e2e.sh`.
 Startup: env → `sql.Open` + ping → `ledger.New` → `engine.New(ids.NewID, 4096, 4096)` → `Load(OpenOrders → engine.Order with Remaining = qty−filled)` → go `engine.Run` → go `settler.Run` → HTTP. SIGINT/SIGTERM: stop HTTP → cancel engine ctx → wait settler drains (≤10s) → close DB.
-- [ ] `scripts/e2e.sh` (curl + jq-free grep): register A,B → faucet both → B sells 0.5 @ 49000 → A buys 0.5 @ 50000 → poll balances until A has BTC 1.5 → recon `"ok":true`. Then restart test: place resting order, kill server, start again, `GET /book` still shows it.
+- [ ] `scripts/e2e.sh` (curl + jq-free grep): register A,B → faucet both → B sells 0.1 @ 49000 → A buys 0.1 @ 50000 → poll balances until A has BTC 1.1 / USDT 5100 and B has USDT 14895.1 / BTC 0.9 → recon `"ok":true`. (0.5 BTC would need 25,000 USDT but the faucet gives 10,000.) The script builds and starts its own server on :18080. Then restart test: place resting order, kill server, start again, `GET /book` still shows it.
 - [ ] `make run` + `make e2e` → PASS; commit `feat: wire exchange binary`.
 
 ---

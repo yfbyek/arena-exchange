@@ -29,7 +29,7 @@ lint:     ## gofmt + go vet 格式和静态检查
 	go vet ./...
 recon:    ## print the reconciliation report 打印对账结果
 	go run ./cmd/recon
-e2e:      ## end-to-end script against a running server 端到端脚本
+e2e:      ## end-to-end: builds and starts its own server on :18080, needs a fresh arena DB 端到端（自己起服务）
 	./scripts/e2e.sh
 loadtest: ## k6 load test against a running server 压测
 	k6 run loadtest/orders.js
