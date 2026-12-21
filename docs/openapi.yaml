@@ -171,6 +171,13 @@ paths:
                   mismatches: { type: array, items: { type: string } }
         "401": { $ref: "#/components/responses/Error" }
 
+  /docs:
+    get:
+      summary: This OpenAPI file (also served at /docs without the /v1 prefix)
+      security: []
+      responses:
+        "200": { description: OK, content: { application/yaml: { schema: { type: string } } } }
+
 components:
   securitySchemes:
     ApiKey: { type: apiKey, in: header, name: X-API-Key }
