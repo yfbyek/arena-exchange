@@ -346,7 +346,7 @@ IDs are returned as **strings** (int64 > 2^53 breaks JS). ID 用字符串返回�
 
 | Code | HTTP | When 何时 |
 |---|---|---|
-| `INVALID_REQUEST` | 400 | bad JSON / missing field 格式错或缺字段 |
+| `INVALID_REQUEST` | 400 | bad JSON / missing field / bad side / Idempotency-Key or client_order_id over 64 bytes (ledger: `ErrInvalidOrder`) 格式错、缺字段、方向不对、幂等键或 client_order_id 超过 64 字节 |
 | `MISSING_IDEMPOTENCY_KEY` | 400 | header missing 缺幂等键 |
 | `INVALID_TICK` / `INVALID_LOT` | 400 | not a multiple of tick/lot 不是档位或手数的整数倍 |
 | `OUT_OF_BOUNDS` | 400 | price/qty ≤ 0 or above max 超出范围 |

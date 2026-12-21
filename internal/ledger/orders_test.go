@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -207,4 +208,51 @@ func TestOrderQueries(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, everyone, 2)
 	require.Equal(t, []int64{o1.ID, o3.ID}, []int64{everyone[0].ID, everyone[1].ID})
+}
+
+// TestPlaceOrderValidates: the ledger re-checks its input even though the API already did (defence
+// in depth). Bad price/qty → the money.Err* error; bad side or key → ErrInvalidOrder. Either way
+// nothing is written: no journal, no order, no hold.
+// 账本会再检查一遍输入（纵深防御），即使接口已经查过。价格/数量不对 → money.Err*；方向或键不对 → ErrInvalidOrder。
+// 无论哪种都不写任何东西：没有 journal、订单和冻结。
+func TestPlaceOrderValidates(t *testing.T) {
+	l, db := newLedger(t)
+	uid := newUser(t, l)
+	require.NoError(t, l.Faucet(context.Background(), uid, nowUTC()))
+	journals0 := count(t, db, `SELECT COUNT(*) FROM journals`)
+	good := PlaceOrderInput{UserID: uid, Side: "buy", Price: 100 * usdt, Qty: money.Lot, IdemKey: "k"}
+
+	cases := []struct {
+		name   string
+		mutate func(in *PlaceOrderInput)
+		want   error
+	}{
+		{"1-sat buy", func(in *PlaceOrderInput) { in.Qty = 1 }, money.ErrInvalidLot},
+		{"zero qty", func(in *PlaceOrderInput) { in.Qty = 0 }, money.ErrOutOfBounds},
+		{"qty over max", func(in *PlaceOrderInput) { in.Qty = money.MaxQty + money.Lot }, money.ErrOutOfBounds},
+		{"price off tick", func(in *PlaceOrderInput) { in.Price++ }, money.ErrInvalidTick},
+		{"zero price", func(in *PlaceOrderInput) { in.Price = 0 }, money.ErrOutOfBounds},
+		{"bad side", func(in *PlaceOrderInput) { in.Side = "BUY" }, ErrInvalidOrder},
+		{"empty key", func(in *PlaceOrderInput) { in.IdemKey = "" }, ErrInvalidOrder},
+		{"65-char key", func(in *PlaceOrderInput) { in.IdemKey = strings.Repeat("k", 65) }, ErrInvalidOrder},
+		{"65-char client order id", func(in *PlaceOrderInput) { in.ClientOrderID = strings.Repeat("c", 65) }, ErrInvalidOrder},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := good
+			in.OrderID = ids.NewID()
+			c.mutate(&in)
+			_, _, err := l.PlaceOrder(context.Background(), in)
+			require.ErrorIs(t, err, c.want)
+		})
+	}
+	require.Equal(t, journals0, count(t, db, `SELECT COUNT(*) FROM journals`), "nothing written")
+	require.Equal(t, 0, count(t, db, `SELECT COUNT(*) FROM orders`))
+	require.Zero(t, bal(t, l, uid, "USDT").Held)
+
+	// The limits are inclusive: a 64-char key is fine. 上限包含边界：64 个字符的键可以用。
+	in := good
+	in.OrderID, in.IdemKey = ids.NewID(), strings.Repeat("k", 64)
+	_, _, err := l.PlaceOrder(context.Background(), in)
+	require.NoError(t, err)
 }

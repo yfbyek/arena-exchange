@@ -37,9 +37,10 @@ const (
 	AccountFeeBTC      int64 = 6
 )
 
-// PlaceOrderInput is a validated limit order. Price/Qty already passed money.ValidatePrice/ValidateQty.
+// PlaceOrderInput is a limit order. The API validates it first; PlaceOrder checks it again
+// (price/qty → money.Err*, side/keys → ErrInvalidOrder) before any money moves.
 // IdemKey is the client's Idempotency-Key header; the ledger namespaces it as order:<user_id>:<key>.
-// PlaceOrderInput 是已校验的限价单。IdemKey 是客户端的幂等键，账本会加上 order:<用户>: 前缀。
+// PlaceOrderInput 是一张限价单。接口层先校验，PlaceOrder 动钱前会再查一遍。IdemKey 是客户端的幂等键，账本会加上 order:<用户>: 前缀。
 type PlaceOrderInput struct {
 	OrderID       int64
 	UserID        int64
