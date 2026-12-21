@@ -31,5 +31,5 @@ recon:    ## print the reconciliation report 打印对账结果
 	go run ./cmd/recon
 e2e:      ## end-to-end: builds and starts its own server on :18080, needs a fresh arena DB 端到端（自己起服务）
 	./scripts/e2e.sh
-loadtest: ## k6 load test against a running server 压测
-	k6 run loadtest/orders.js
+loadtest: ## k6 load test against `make run` (:8080; set BASE_URL for another) 压测
+	k6 run -e BASE_URL=$${BASE_URL:-http://localhost:8080} loadtest/orders.js
