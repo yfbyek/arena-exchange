@@ -23,7 +23,7 @@ build:    ## compile everything 编译全部
 web:      ## start the Next.js dev server on :3000 启动前端
 	cd web && pnpm dev
 test:     ## all Go tests with the race detector 跑全部测试（带竞争检测）
-	go test ./... -race -count=1
+	go test ./... -race -count=1 -p 1   # -p 1: packages share arena_test 各包共用测试库，串行跑
 lint:     ## gofmt + go vet 格式和静态检查
 	@test -z "$$(gofmt -l .)" || (gofmt -l . && exit 1)
 	go vet ./...
