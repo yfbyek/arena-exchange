@@ -438,3 +438,15 @@ EN: `ok++` on a plain `int64` would fail `-race`. Since Go 1.22 each loop iterat
 | (no equivalent in JS) | `go test -race` | always in `make test` |
 | `switch (cmd.type)` | `switch c := cmd.(type)` | type switch |
 | lower-bound + `splice` | `sort.Search` + `slices.Insert` | reassign the slice |
+
+---
+
+## How our code does it 我们的代码怎么做
+
+- [`internal/engine/engine.go`](../../internal/engine/engine.go) — `Run(ctx)` is the single writer: a `select` on `ctx.Done()` and `cmds`, then a type switch in `handle`. Real names differ a little from §7 and Exercise 1: commands travel on a `chan any`, `PlaceCmd` carries an `Order` **value** (the engine takes its own copy), and `TrySubmit(cmd) bool` returns `false` when full (the API maps that to 503 `BUSY`) instead of `Submit` + `ErrBusy`. `Run(ctx)` 是单一写者：`select` 同时等 `ctx.Done()` 和 `cmds`，再在 `handle` 里做类型 switch。和第 7 节、练习 1 的示意代码略有不同：命令走 `chan any`；`PlaceCmd` 带的是 `Order` **值**（引擎自己留一份副本）；`TrySubmit(cmd) bool` 满了返回 `false`（接口转成 503 `BUSY`），而不是 `Submit` + `ErrBusy`。
+- `place` is TECH-SPEC §5.3 line by line: best opposite level → `crosses` → self-trade check → `trade` at the maker's price → `book.remove` a filled maker → `book.rest` the remainder. `place` 逐行对应 §5.3：对手方最优档 → `crosses` → 防自成交 → 按 maker 价 `trade` → 删掉成交完的 maker → `rest` 剩余部分。
+- `emit` blocks while the event buffer is full (a trade is never dropped) but gives up on `ctx.Done()`, so shutdown can't hang; `Run` closes `Events` with `defer`, which ends the settler's `range`. `emit` 在事件缓冲满时阻塞（成交绝不丢），但 `ctx.Done()` 时放弃，关机不会卡住；`Run` 用 `defer` 关闭 `Events`，结算的 `range` 随之结束。
+- `cancel`: someone else's or an unknown order → `Reply <- CancelResult{Err: ErrNotFound}` straight away; otherwise `remove`, then `CancelledEvent{Reason: "user", Reply: cmd.Reply}` and the **settler** answers after `ReleaseHold`. Self-trade sends `Reason: "self_trade"` with `Reply: nil`. 撤别人的或不存在的单直接回 `ErrNotFound`；否则先 `remove`，再发带 `cmd.Reply` 的 `CancelledEvent`，由**结算方**解冻后回复。防自成交发 `self_trade`，`Reply` 为 nil。
+- [`internal/engine/book.go`](../../internal/engine/book.go) — `Book{Bids, Asks, byID}` exactly as §8; `b.levels(side)` gives you `&b.Bids` / `&b.Asks` for hint 1; `rest` is the `TODO(owner)` stub with the hints and the list of tests to make pass. 结构和第 8 节一样；`b.levels(side)` 就是提示 1 里的字段指针；`rest` 是留给你的 `TODO(owner)`，注释里有提示和要通过的测试名。
+- [`internal/engine/book_test.go`](../../internal/engine/book_test.go) — `TestRestSortsLevels` and `TestRestSamePriceOrdersByID` contain cases 1–6 of §10 (yes, case 5 is there: IDs arrive 3, 9, 7 → `[3 7 9]`), and `requireBookConsistent` checks the "no empty level, `byID` = same pointers" rules. `-run TestRest` runs both. 这两个测试包含第 10 节用例 1–6（用例 5 在：3、9、7 到达 → `[3 7 9]`）；`requireBookConsistent` 检查「无空档、`byID` 是同一指针」。
+- [`internal/engine/engine_test.go`](../../internal/engine/engine_test.go) — `TestDeterminism` (same 500 commands twice → same events) and `TestPropertyNeverCrossed` (10,000 random commands; never crossed; traded + cancelled + resting = qty for every order) are the single-writer payoff from §7. Numbers: [`docs/bench-engine.txt`](../bench-engine.txt). 单一写者带来的好处由这两个测试证明；性能数据见基准文件。
