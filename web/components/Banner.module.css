@@ -1,0 +1,13 @@
+/* sticky: stays at the top while the page scrolls, so the warning is always visible (PRD §5).
+   sticky：页面滚动时也固定在顶部，提示一直可见（PRD §5）。 */
+.banner {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--warn);
+  color: #000;
+  text-align: center;
+  font-weight: 700;
+  padding: 6px 12px;
+  letter-spacing: 0.02em;
+}

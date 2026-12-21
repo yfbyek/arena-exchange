@@ -85,9 +85,10 @@ const reviver = (_k: string, v: unknown) =>
   v && typeof v === "object" && "$big" in v ? BigInt((v as { $big: string }).$big) : v;
 
 function seed(): State {
-  const s: State = { users: [], orders: [], trades: [], idem: {}, nextId: "1000000000001", nextReq: 1, lastBotTick: 0 };
-  // A fixed, deterministic starting book so screenshots and demos look the same every time.
-  // 固定的初始订单簿，截图和演示每次都一样。
+  const s: State = { users: [], orders: [], trades: [], idem: {}, nextId: "1000000000001", nextReq: 1, lastBotTick: Date.now() };
+  // A fixed, deterministic starting book so screenshots and demos look the same every time
+  // (lastBotTick = now: the bot first moves BOT_TICK_MS after a reset).
+  // 固定的初始订单簿，截图和演示每次都一样（lastBotTick 设为现在：重置后过 BOT_TICK_MS 做市商才第一次动）。
   const qtys = ["300", "1200", "500", "2500", "800", "1500"].map(BigInt); // in lots 单位：手
   qtys.forEach((lots, i) => {
     const k = BigInt(i + 1);

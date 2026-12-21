@@ -1,0 +1,53 @@
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.brand {
+  font-size: 16px;
+  font-weight: 700;
+}
+.market {
+  font-weight: 600;
+  color: var(--muted);
+}
+.badge {
+  font-size: 11px;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+.spacer {
+  flex: 1;
+}
+.key {
+  font-family: ui-monospace, Menlo, monospace;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 8px;
+}
+.input {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 8px;
+  width: 200px;
+}
+.form {
+  display: flex;
+  gap: 6px;
+}
+/* a full-width message line under the bar 顶栏下方占满一行的消息 */
+.line {
+  flex-basis: 100%;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.notice {
+  color: var(--warn);
+}

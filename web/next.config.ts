@@ -16,6 +16,9 @@ const nextConfig: NextConfig = {
   // create-next-app（Next 16）生成的默认项，原样保留。
   cacheComponents: true,
   partialPrefetching: true,
+  // Hide the floating dev-mode "N" badge so dev screenshots show only the page.
+  // 隐藏开发模式左下角的「N」浮标，开发时的截图里只有页面本身。
+  devIndicators: false,
   async rewrites() {
     return [{ source: "/api/:path*", destination: `${API_ORIGIN}/v1/:path*` }];
   },
