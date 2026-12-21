@@ -103,7 +103,7 @@ type orderPlacedPayload struct {
 // "new", in one transaction (TECH-SPEC §6.1). The caller (API) then sends it to the engine.
 //
 // Input is re-validated first (validateOrder): bad price/qty → money.Err*, bad side or key →
-// ErrInvalidOrder, and nothing is written.
+// ErrInvalidOrder, and nothing is written. A deadlock (MySQL 1213) retries the whole transaction once.
 //
 // Idempotency: the journal key is order:<user_id>:<IdemKey>. If that key was used before, nothing
 // new is written and the ORIGINAL order is returned with replay=true — even if this request's body
@@ -116,7 +116,7 @@ type orderPlacedPayload struct {
 //
 // PlaceOrder 为限价单冻结资金，并插入状态为 new 的订单，全部在一个事务里（技术方案 §6.1）。
 // 之后由接口把订单发给撮合引擎。先再校验一遍参数（validateOrder）：价格/数量不对 → money.Err*，
-// 方向或键不对 → ErrInvalidOrder，什么都不写。
+// 方向或键不对 → ErrInvalidOrder，什么都不写。遇到死锁（MySQL 1213）整个事务重试一次。
 // 幂等：journal 键是 order:<用户>:<IdemKey>。键用过就什么都不写，返回原订单且 replay=true，
 // 即使这次请求体不同（Review Focus 4：以键为准，不看请求体）。
 // 资金：买单冻结 Quote(Price, Qty) USDT，卖单冻结 Qty BTC（技术方案 §3.3b）：同一账户可用 −金额、冻结 +金额。
@@ -127,6 +127,19 @@ func (l *Ledger) PlaceOrder(ctx context.Context, in PlaceOrderInput) (o Order, r
 	if err != nil {
 		return Order{}, false, err
 	}
+	// The whole transaction is retried once on a deadlock (MySQL 1213); see retryOnDeadlock.
+	// 遇到死锁（MySQL 1213）整个事务重试一次，见 retryOnDeadlock。
+	err = retryOnDeadlock(func() error {
+		var txErr error
+		o, replay, txErr = l.placeOrderTx(ctx, in, asset, amount)
+		return txErr
+	})
+	return o, replay, err
+}
+
+// placeOrderTx is one attempt of PlaceOrder: one transaction from BEGIN to COMMIT, for input that
+// validateOrder already accepted. placeOrderTx 是 PlaceOrder 的一次尝试：从 BEGIN 到 COMMIT 的一个事务，输入已通过 validateOrder。
+func (l *Ledger) placeOrderTx(ctx context.Context, in PlaceOrderInput, asset string, amount int64) (o Order, replay bool, err error) {
 	key := fmt.Sprintf("order:%d:%s", in.UserID, in.IdemKey)
 
 	tx, err := l.db.BeginTx(ctx, nil)

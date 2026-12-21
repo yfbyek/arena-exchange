@@ -224,3 +224,27 @@ func duplicateKeyName(err error) (name string, ok bool) {
 	}
 	return name, true
 }
+
+// isDeadlock reports whether err is MySQL error 1213: InnoDB found a lock cycle and rolled this
+// transaction back as the victim. isDeadlock 判断 err 是否是 MySQL 1213：InnoDB 发现锁成环，把本事务当成牺牲者回滚了。
+func isDeadlock(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == 1213
+}
+
+// retryOnDeadlock runs fn (one whole transaction) and, if it failed with a deadlock, runs it once
+// more. After a 1213 MySQL has already rolled the transaction back, so nothing is half-done and a
+// fresh attempt is safe; usually the other transaction has finished by then. Only one retry: if it
+// deadlocks again, something keeps colliding and the caller should see the error, not a loop.
+// fn must start its own transaction each time it is called.
+//
+// retryOnDeadlock 执行 fn（一个完整事务），如果因为死锁失败，就再执行一次。收到 1213 时 MySQL 已经回滚了整个事务，
+// 没有做到一半的东西，重来是安全的；通常另一个事务这时已经结束。只重试一次：再死锁说明一直在冲突，
+// 应该让调用方看到错误，而不是一直循环。fn 每次被调用都必须自己开新事务。
+func retryOnDeadlock(fn func() error) error {
+	err := fn()
+	if isDeadlock(err) {
+		err = fn()
+	}
+	return err
+}

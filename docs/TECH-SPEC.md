@@ -195,6 +195,7 @@ Column widened to `VARCHAR(128)` (SPEC had 64; a UUID + prefix + user id can exc
 - Step 2's conditional `UPDATE … WHERE available >= ?` takes a **row lock** and checks in one atomic statement — two concurrent holds can't both pass. 条件更新加行锁并在同一条语句里检查，两个并发冻结不可能都通过。
 - `SettleTrade` touches up to 5 account rows. It locks them first with `SELECT … FOR UPDATE` **in ascending account_id order**. If every transaction locks in the same order, no two can wait on each other → no deadlock. 结算最多动 5 行，先按 account_id 从小到大加锁。所有事务按同一顺序加锁，就不会互相等待，不会死锁。
 - `SettleTrade` then locks its two order rows (`SELECT … FROM orders WHERE id IN (?,?) ORDER BY id FOR UPDATE`) and checks the engine's trade against them: sides, users, `BuyLimitPrice` == buy order price, both open, sell price ≤ price ≤ buy price, tick/lot, qty ≤ what is left, maker/taker are the two orders. Any difference → `ErrTradeMismatch`, nothing moves; `held_used` uses the buy price read from MySQL. Lock order is always **accounts first, then orders** (ReleaseHold does the same), so a cancel and a fill of one order can't deadlock. 结算接着锁两张订单，把引擎的成交逐项和库里核对，不一致 → `ErrTradeMismatch`，不动钱；`held_used` 用库里的买单价格。加锁顺序永远是先账户后订单（解冻也一样），撤单和成交不会死锁。
+- If `PlaceOrder`'s transaction still fails with a deadlock (MySQL 1213; InnoDB already rolled it back), the whole transaction is retried **once** (`retryOnDeadlock`). 下单事务如果还是死锁（1213，InnoDB 已回滚），整个事务重试一次。
 - Isolation: MySQL default REPEATABLE READ is fine because we lock what we change. 默认隔离级别够用，因为要改的行都锁了。
 
 ### 3.7 Reconciliation 对账
