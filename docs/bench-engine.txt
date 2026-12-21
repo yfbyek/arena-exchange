@@ -1,0 +1,13 @@
+go version go1.26.5 darwin/arm64
+goos: darwin
+goarch: arm64
+pkg: github.com/yfbyek/arena-exchange/internal/engine
+cpu: Apple M4 Pro
+BenchmarkPlace/book-14         	 3960405	       354.0 ns/op	   2824930 orders/s	     190 B/op	       3 allocs/op
+BenchmarkPlace/book-14         	 4169365	       364.7 ns/op	   2741916 orders/s	     195 B/op	       3 allocs/op
+BenchmarkPlace/book-14         	 4173394	       355.4 ns/op	   2813995 orders/s	     195 B/op	       3 allocs/op
+BenchmarkPlace/channels-14     	 2613558	       500.1 ns/op	   1999578 orders/s	     193 B/op	       3 allocs/op
+BenchmarkPlace/channels-14     	 2532049	       485.0 ns/op	   2061671 orders/s	     194 B/op	       3 allocs/op
+BenchmarkPlace/channels-14     	 2445920	       501.4 ns/op	   1994560 orders/s	     194 B/op	       3 allocs/op
+PASS
+ok  	github.com/yfbyek/arena-exchange/internal/engine	8.539s
