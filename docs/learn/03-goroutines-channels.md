@@ -374,17 +374,17 @@ func TestRest(t *testing.T) {
 
 ## Exercises 练习
 
-**1. BUSY in a test.** Create an engine whose `cmds` has capacity 2 and is **not** running. Show with a test that two `Submit`s succeed and the third returns `ErrBusy`. 写测试：容量为 2 且未启动的引擎，前两次 `Submit` 成功，第三次返回 `ErrBusy`。
+**1. BUSY in a test.** Using the real API, create an engine with a command buffer of 2 that is **not** running. Show with a test that two `TrySubmit`s return `true` and the third returns `false` (the API turns that into 503 `BUSY`). 用真实接口写测试：命令缓冲为 2 且未启动的引擎，前两次 `TrySubmit` 返回 true，第三次返回 false（接口会把它转成 503 `BUSY`）。
 
 <details><summary>Answer 答案</summary>
 
 ```go
-// verified
 func TestBusy(t *testing.T) {
-	e := &Engine{cmds: make(chan Command, 2)}
-	require.NoError(t, e.Submit(PlaceCmd{&Order{ID: 1}}))
-	require.NoError(t, e.Submit(PlaceCmd{&Order{ID: 2}}))
-	require.ErrorIs(t, e.Submit(PlaceCmd{&Order{ID: 3}}), ErrBusy)
+	next := int64(0)
+	e := New(func() int64 { next++; return next }, 2, 16) // cmdBuf 2, never Run
+	require.True(t, e.TrySubmit(PlaceCmd{Order: Order{ID: 1, Side: Buy, Price: 10_000, Remaining: 10_000}}))
+	require.True(t, e.TrySubmit(PlaceCmd{Order: Order{ID: 2, Side: Buy, Price: 10_000, Remaining: 10_000}}))
+	require.False(t, e.TrySubmit(PlaceCmd{Order: Order{ID: 3, Side: Buy, Price: 10_000, Remaining: 10_000}}))
 }
 ```
 EN: nobody receives, so the buffer fills and `select … default` takes the default branch. 中文：没人接收，缓冲满了，`select` 走 `default` 分支。
