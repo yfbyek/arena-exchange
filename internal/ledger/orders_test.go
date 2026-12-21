@@ -256,3 +256,52 @@ func TestPlaceOrderValidates(t *testing.T) {
 	_, _, err := l.PlaceOrder(context.Background(), in)
 	require.NoError(t, err)
 }
+
+// TestPlaceOrderDuplicateOrderID: a second order with an id that is already stored (different
+// Idempotency-Key, no client_order_id) hits orders' PRIMARY key. That is an id-generator bug, not
+// the client's fault, so it must come back as a real error — not ErrClientOrderIDTaken — and leave
+// nothing behind.
+// 第二张单用了库里已有的订单号（幂等键不同、没有 client_order_id），撞的是 orders 的主键。
+// 这是 ID 生成器的 bug，不是客户端的错，所以必须返回真正的错误而不是 ErrClientOrderIDTaken，并且什么都不留下。
+func TestPlaceOrderDuplicateOrderID(t *testing.T) {
+	l, db := newLedger(t)
+	uid := newUser(t, l)
+	require.NoError(t, l.Faucet(context.Background(), uid, nowUTC()))
+	first := place(t, l, uid, "buy", 100*usdt, btc/100, "a")
+
+	_, _, err := l.PlaceOrder(context.Background(), PlaceOrderInput{OrderID: first.ID, UserID: uid,
+		Side: "buy", Price: 100 * usdt, Qty: btc / 100, IdemKey: "b"})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrClientOrderIDTaken)
+	require.Equal(t, 1, count(t, db, `SELECT COUNT(*) FROM orders`))
+	require.Equal(t, first.HeldRemaining, bal(t, l, uid, "USDT").Held, "the second hold rolled back")
+}
+
+// TestMaxID: MaxID is 0 on an empty exchange and otherwise the largest id over orders AND trades,
+// whichever table holds it. ids.EnsureAbove(MaxID) at startup then keeps new ids above both.
+// 空交易所的 MaxID 是 0；否则是 orders 和 trades 两张表里最大的 id，不管在哪张表。
+// 启动时调 ids.EnsureAbove(MaxID)，新 id 就一定比两张表里的都大。
+func TestMaxID(t *testing.T) {
+	l, _ := newLedger(t)
+	ctx := context.Background()
+	got, err := l.MaxID(ctx)
+	require.NoError(t, err)
+	require.Zero(t, got)
+
+	_, _, buy, sell := workedExample(t, l)
+	tr := tradeBetween(buy, sell, false, btc/2) // trade id minted after both orders 成交号在两张单之后生成
+	require.NoError(t, l.SettleTrade(ctx, tr))
+	got, err = l.MaxID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, tr.ID, got, "largest id is in trades")
+
+	uid := newUser(t, l)
+	fund(t, l, uid, 0, btc)
+	big := tr.ID + 1_000_000
+	_, _, err = l.PlaceOrder(ctx, PlaceOrderInput{OrderID: big, UserID: uid, Side: "sell",
+		Price: 100 * usdt, Qty: btc / 100, IdemKey: "big"})
+	require.NoError(t, err)
+	got, err = l.MaxID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, big, got, "largest id is in orders")
+}

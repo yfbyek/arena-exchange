@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -196,4 +197,30 @@ func writeOutbox(ctx context.Context, tx *sql.Tx, typ string, key string, payloa
 func isDuplicate(err error) bool {
 	var me *mysql.MySQLError
 	return errors.As(err, &me) && me.Number == 1062
+}
+
+// duplicateKeyName returns the name of the UNIQUE index a MySQL 1062 error hit, e.g. "uq_client" or
+// "PRIMARY", so callers can tell which rule was broken. MySQL 8 writes the message as
+// "Duplicate entry '<value>' for key '<table>.<index>'" (older versions leave out "<table>.").
+// We search from the END: the value part is user input (a client_order_id can contain
+// " for key '"), the index name is always last. ok is false if err is not a 1062.
+//
+// duplicateKeyName 返回 MySQL 1062 错误撞上的唯一索引名，比如 "uq_client" 或 "PRIMARY"，让调用方知道违反了哪条规则。
+// MySQL 8 的消息格式是 "Duplicate entry '<值>' for key '<表>.<索引>'"（老版本没有 "<表>." 前缀）。
+// 从末尾往前找：值来自用户输入（client_order_id 里可能就有 " for key '"），索引名永远在最后。err 不是 1062 时 ok 为 false。
+func duplicateKeyName(err error) (name string, ok bool) {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) || me.Number != 1062 {
+		return "", false
+	}
+	const marker = " for key '"
+	i := strings.LastIndex(me.Message, marker)
+	if i < 0 {
+		return "", true // unexpected format: a duplicate, but we can't say which key 格式意外：是重复，但不知道哪个键
+	}
+	name = strings.TrimSuffix(me.Message[i+len(marker):], "'")
+	if dot := strings.LastIndex(name, "."); dot >= 0 {
+		name = name[dot+1:] // drop the "<table>." prefix 去掉 "<表>." 前缀
+	}
+	return name, true
 }

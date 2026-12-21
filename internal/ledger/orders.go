@@ -172,10 +172,14 @@ func (l *Ledger) PlaceOrder(ctx context.Context, in PlaceOrderInput) (o Order, r
 		`INSERT INTO orders (id, user_id, pair, side, type, price, qty, filled_qty, held_remaining, status, client_order_id, created_at)
 		 VALUES (?, ?, ?, ?, 'limit', ?, ?, 0, ?, ?, ?, ?)`,
 		o.ID, o.UserID, pairBTCUSDT, o.Side, o.Price, o.Qty, o.HeldRemaining, o.Status, clientID, o.CreatedAt); err != nil {
-		if isDuplicate(err) {
+		// Only uq_client (user_id, client_order_id) is the client's fault. A PRIMARY hit means the order
+		// id is already taken — an id-generator bug (see ids.EnsureAbove) — so it stays a real error.
+		// 只有 uq_client（user_id, client_order_id）是客户端的问题。撞主键说明订单号已被占用，是 ID 生成器的 bug
+		// （见 ids.EnsureAbove），所以要当成真正的错误返回。
+		if key, dup := duplicateKeyName(err); dup && key == "uq_client" {
 			return Order{}, false, ErrClientOrderIDTaken
 		}
-		return Order{}, false, fmt.Errorf("insert order: %w", err)
+		return Order{}, false, fmt.Errorf("insert order %d: %w", o.ID, err)
 	}
 
 	// 5. Outbox. 5. 写 outbox。
@@ -260,6 +264,24 @@ func (l *Ledger) UserOrders(ctx context.Context, userID int64, status string) ([
 func (l *Ledger) OpenOrders(ctx context.Context) ([]Order, error) {
 	return l.queryOrders(ctx,
 		`SELECT `+orderCols+` FROM orders WHERE status IN ('new', 'partially_filled') ORDER BY id`)
+}
+
+// MaxID returns the largest id stored in orders or trades (0 when both are empty). Both kinds of
+// id come from internal/ids, so the exchange calls ids.EnsureAbove(MaxID) at startup to make sure a
+// restarted process never issues an id that is already taken or older than stored ones.
+// MaxID 返回 orders 和 trades 两张表里最大的 id（都为空时是 0）。两种 id 都来自 internal/ids，
+// 所以交易所启动时调 ids.EnsureAbove(MaxID)，保证重启后的进程不会发出已被占用或比库里更旧的 id。
+func (l *Ledger) MaxID(ctx context.Context) (int64, error) {
+	var id int64
+	// MAX over a PRIMARY KEY reads one end of the index, so each subquery is instant.
+	// 对主键取 MAX 只读索引的一端，每个子查询都是瞬间完成。
+	err := l.db.QueryRowContext(ctx,
+		`SELECT GREATEST(COALESCE((SELECT MAX(id) FROM orders), 0),
+		                 COALESCE((SELECT MAX(id) FROM trades), 0))`).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("max id: %w", err)
+	}
+	return id, nil
 }
 
 // queryOrders runs a SELECT of orderCols and scans every row. queryOrders 执行查询并读出所有订单。

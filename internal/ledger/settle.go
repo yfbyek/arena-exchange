@@ -23,8 +23,9 @@ type tradeSettledPayload struct {
 }
 
 // SettleTrade applies one fill from the engine to balances and orders, in one transaction.
-// Called only by the settler goroutine, in engine order. Key trade:<id>: a repeat returns nil,
-// so the settler can safely retry after any error.
+// Called only by the settler goroutine, in engine order. Key trade:<id>: a repeat with the same
+// orders, qty and price returns nil, so the settler can safely retry after any error; a repeat with
+// different numbers is ErrTradeMismatch (sameAsStored).
 //
 // The Trade is NOT trusted: after locking, both order rows are read back and checked against it
 // (see checkTradeAgainstOrders). Any disagreement → ErrTradeMismatch and nothing moves.
@@ -42,7 +43,8 @@ type tradeSettledPayload struct {
 // Zero rows (refund 0 when the buyer is the maker) are skipped by move.
 //
 // SettleTrade 把引擎的一笔成交记到余额和订单上，一个事务完成。只由结算 goroutine 按引擎顺序调用。
-// 键 trade:<id>：重复调用返回 nil，所以结算 goroutine 出错后可以放心重试。
+// 键 trade:<id>：订单、数量、价格都相同的重复调用返回 nil，所以结算 goroutine 出错后可以放心重试；
+// 数字不同的重复返回 ErrTradeMismatch（sameAsStored）。
 // 不相信传进来的 Trade：加锁后读回两张订单逐项核对（见 checkTradeAgainstOrders），对不上 → ErrTradeMismatch，什么都不动。
 // 资金见上（技术方案 §3.3c），heldUsed 用库里买单的价格算：买方冻结 −heldUsed、可用 +退款；卖方 USDT 可用 +(成交额−手续费)；
 // 手续费账户 +手续费；卖方 BTC 冻结 −qty；买方 BTC 可用 +qty。USDT 合计 0，BTC 合计 0。
@@ -61,11 +63,16 @@ func (l *Ledger) SettleTrade(ctx context.Context, t Trade) error {
 	}
 	defer tx.Rollback() // a mismatch returns early: journal and everything else roll back 核对失败提前返回，journal 一起回滚
 
-	// 1. Journal; already settled → nil. 1. journal；已结算过 → 返回 nil。
+	// 1. Journal. Already settled → nil, but only if it really is the same trade (sameAsStored).
+	// 1. journal。已结算过 → 返回 nil，但前提是确实是同一笔成交（sameAsStored）。
 	jid, dup, err := insertJournal(ctx, tx, "trade", "trade", strconv.FormatInt(t.ID, 10),
 		fmt.Sprintf("trade:%d", t.ID))
-	if err != nil || dup {
+	if err != nil {
 		return err
+	}
+	if dup {
+		_ = tx.Rollback() // release the connection before reading on the pool 先释放连接再在连接池上读
+		return l.sameAsStored(ctx, t)
 	}
 
 	// Lock the up-to-5 rows we will change, ascending account_id (TECH-SPEC §3.6).
@@ -149,6 +156,27 @@ func (l *Ledger) SettleTrade(ctx context.Context, t Trade) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// sameAsStored is the replay check for trade:<id>. A settler retry sends exactly the same trade, so
+// it returns nil. If the stored trades row has different orders, qty or price, the engine used one
+// id for two fills: answering nil would silently drop the second one, so it is ErrTradeMismatch.
+// sameAsStored 是 trade:<id> 的重放检查。结算 goroutine 重试时发的是完全相同的成交，返回 nil。
+// 如果库里那行 trades 的订单、数量或价格不同，说明引擎给两笔成交用了同一个 id：返回 nil 会悄悄丢掉第二笔，所以返回 ErrTradeMismatch。
+func (l *Ledger) sameAsStored(ctx context.Context, t Trade) error {
+	var buyID, sellID, qty, price int64
+	if err := l.db.QueryRowContext(ctx,
+		`SELECT buy_order_id, sell_order_id, qty, price FROM trades WHERE id = ?`, t.ID).
+		Scan(&buyID, &sellID, &qty, &price); err != nil {
+		// The journal and the trades row commit together, so a missing row is a bug.
+		// journal 和 trades 行一起提交，所以查不到就是 bug。
+		return fmt.Errorf("settle trade %d: journal exists but trades row can't be read: %w", t.ID, err)
+	}
+	if buyID != t.BuyOrderID || sellID != t.SellOrderID || qty != t.Qty || price != t.Price {
+		return fmt.Errorf("settle trade %d: already settled as buy %d / sell %d / qty %d @ %d, now buy %d / sell %d / qty %d @ %d: %w",
+			t.ID, buyID, sellID, qty, price, t.BuyOrderID, t.SellOrderID, t.Qty, t.Price, ErrTradeMismatch)
+	}
+	return nil
 }
 
 // lockedOrder is the part of an orders row SettleTrade checks. lockedOrder 是结算要核对的订单字段。

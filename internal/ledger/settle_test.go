@@ -114,6 +114,38 @@ func TestSettleIdempotent(t *testing.T) {
 	require.Equal(t, btc/2, order(t, l, buy).FilledQty)
 }
 
+// TestSettleReplayDifferentTrade: trade:<id> is the idempotency key, so a repeat with the SAME
+// numbers is a safe no-op (nil). A repeat with different orders, qty or price under the same id
+// is not a retry — it means the engine reused an id — so it must be ErrTradeMismatch, not a silent
+// nil that would hide a fill that never got settled.
+// trade:<id> 是幂等键，所以数字完全相同的重复是安全的空操作（nil）。同一个 id 但订单、数量或价格不同就不是重试，
+// 而是引擎重复用了 id，必须返回 ErrTradeMismatch，不能悄悄返回 nil，否则会藏起一笔永远没结算的成交。
+func TestSettleReplayDifferentTrade(t *testing.T) {
+	l, db := newLedger(t)
+	alice, bob, buy, sell := workedExample(t, l)
+	ctx := context.Background()
+	tr := tradeBetween(buy, sell, false, btc/4)
+	require.NoError(t, l.SettleTrade(ctx, tr))
+	require.NoError(t, l.SettleTrade(ctx, tr), "same numbers: plain retry")
+	before := snapshot(t, l, db, alice, bob)
+
+	cases := map[string]func(tr *Trade){
+		"qty":        func(tr *Trade) { tr.Qty = btc / 8 },
+		"price":      func(tr *Trade) { tr.Price += money.Tick },
+		"buy order":  func(tr *Trade) { tr.BuyOrderID = ids.NewID() },
+		"sell order": func(tr *Trade) { tr.SellOrderID = ids.NewID() },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			again := tr
+			mutate(&again)
+			require.ErrorIs(t, l.SettleTrade(ctx, again), ErrTradeMismatch)
+		})
+	}
+	require.Equal(t, before, snapshot(t, l, db, alice, bob))
+	require.Equal(t, 1, count(t, db, `SELECT COUNT(*) FROM trades`))
+}
+
 // TestSettlePartial: two fills of 0.25 → partially_filled, then filled. This also guards the
 // left-to-right trap: if `filled_qty = filled_qty + ?` ran before the status CASE, the first fill
 // would already see 0.25 + 0.25 = qty and wrongly say "filled".

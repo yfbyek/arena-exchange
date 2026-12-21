@@ -185,7 +185,7 @@ COMMIT
 |---|---|---|
 | PlaceOrder | `order:<user_id>:<Idempotency-Key header>` | the original order (200) 原订单 |
 | Faucet | `faucet:<user_id>:<YYYY-MM-DD UTC>` | `FAUCET_ALREADY_CLAIMED` (409) |
-| SettleTrade | `trade:<trade_id>` | nil (already settled) 已结算 |
+| SettleTrade | `trade:<trade_id>` | nil (already settled) if the stored trade has the same orders, qty and price; otherwise `ErrTradeMismatch` (the id was reused) 已结算返回 nil；订单、数量或价格不同则返回 `ErrTradeMismatch`（id 被重复使用） |
 | ReleaseHold | `release:<order_id>` | nil (already released) 已解冻 |
 
 Column widened to `VARCHAR(128)` (SPEC had 64; a UUID + prefix + user id can exceed it). 字段改成 128 长。
@@ -284,7 +284,9 @@ crosses: buy crosses if taker.Price >= ask.Price; sell if taker.Price <= bid.Pri
 
 ### 5.4 Restart recovery 重启恢复
 On startup, before HTTP opens: load `orders WHERE status IN ('new','partially_filled') ORDER BY id`, `rest()` each with `Remaining = qty − filled_qty`. No matching during load (they were already non-crossing).
+Also call `ids.EnsureAbove(ledger.MaxID())` first, so new order and trade IDs are always above every stored one even if the clock went backwards. A PRIMARY-key clash in `PlaceOrder` is a real error, not `CLIENT_ORDER_ID_TAKEN`.
 启动时、开放接口之前，从库里按订单号加载未完成的订单放回订单簿。加载时不撮合，因为它们本来就不交叉。
+还要先调 `ids.EnsureAbove(ledger.MaxID())`，即使时钟回拨，新的订单号和成交号也一定比库里的都大。`PlaceOrder` 撞主键是真正的错误，不是 `CLIENT_ORDER_ID_TAKEN`。
 
 **Why 为什么**
 - **Single writer 单一写者：** one goroutine owns the book → no mutex, no data race, deterministic. Same idea as LMAX. 一个 goroutine 独占订单簿，不用锁，没有数据竞争，结果确定。

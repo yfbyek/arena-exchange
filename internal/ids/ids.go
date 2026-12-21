@@ -39,6 +39,28 @@ func NewID() int64 {
 	return lastMs<<12 | seq
 }
 
+// EnsureAbove makes every later NewID return a value greater than id. Call it once at startup
+// with the largest id already stored (ledger.MaxID): NewID only remembers ids inside this process,
+// so after a restart a clock that went backwards — or a previous run that borrowed future
+// milliseconds — could hand out an id that already exists, or one that sorts before older orders
+// and breaks time priority. If id is already below what NewID would return next, nothing changes.
+//
+// EnsureAbove 让之后所有 NewID 的返回值都大于 id。启动时用库里已有的最大 id（ledger.MaxID）调用一次：
+// NewID 只记得本进程里发过的 id，重启后如果时钟回拨，或者上次运行借用了未来的毫秒，就可能发出已存在的 id，
+// 或者比旧订单还小、破坏时间优先级的 id。如果 id 本来就比下一个 NewID 小，则什么都不改。
+func EnsureAbove(id int64) {
+	mu.Lock()
+	defer mu.Unlock()
+	if id < lastMs<<12|seq {
+		return // already ahead 已经比它大了
+	}
+	// Pretend id was the last one we issued: the next NewID either increments its sequence (same or
+	// earlier millisecond on the clock) or starts a later millisecond — both are > id.
+	// 假装 id 就是我们刚发出的最后一个：下一个 NewID 要么在它的序号上加一（时钟还在同一或更早的毫秒），
+	// 要么进入更晚的毫秒，两种情况都大于 id。
+	lastMs, seq = id>>12, id&(1<<12-1)
+}
+
 // NewEventID returns a 26-character random ID (Crockford base32) for outbox events.
 // NewEventID 返回 26 位随机字符串（Crockford base32），用作 outbox 事件 ID。
 func NewEventID() string {

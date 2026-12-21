@@ -42,3 +42,22 @@ func TestNewEventID(t *testing.T) {
 	require.Len(t, a, 26)
 	require.NotEqual(t, a, b)
 }
+
+// TestEnsureAbove: after a restart the generator starts from the clock, which may be behind an id
+// already stored (clock moved back, or the last run borrowed future milliseconds). EnsureAbove(max)
+// makes every later NewID larger than max; a smaller value changes nothing.
+// 重启后生成器从时钟开始，可能比库里已有的 id 还小（时钟回拨，或者上次运行借用了未来的毫秒）。
+// EnsureAbove(max) 之后所有 NewID 都比 max 大；传更小的值不会有任何影响。
+func TestEnsureAbove(t *testing.T) {
+	stored := NewID() + 5_000<<12 // an id ~5 s in the future 大约 5 秒后的 id
+	EnsureAbove(stored)
+	prev := stored
+	for range 10_000 { // crosses several 4,096-id milliseconds 跨过好几个毫秒的序号上限
+		id := NewID()
+		require.Greater(t, id, prev)
+		prev = id
+	}
+
+	EnsureAbove(1) // far below: no effect 小得多：没有影响
+	require.Greater(t, NewID(), prev)
+}
