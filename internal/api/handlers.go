@@ -66,6 +66,24 @@ type tradeJSON struct {
 	CreatedAt string `json:"created_at"`
 }
 
+// Response structs rather than maps: a JSON encoder sorts map keys, a struct keeps the field order of
+// docs/openapi.yaml ("bids" before "asks", "ok" before "mismatches"), which is easier to read and to grep.
+// 响应用结构体而不是 map：JSON 编码时 map 的键会被排序，结构体保持 openapi.yaml 的字段顺序，读起来、grep 起来都更方便。
+type registerResp struct {
+	UserID string `json:"user_id"`
+	APIKey string `json:"api_key"` // shown once, never stored in plaintext 只显示一次，明文不入库
+}
+
+type bookResp struct {
+	Bids [][2]string `json:"bids"` // [price, qty], high → low 从高到低
+	Asks [][2]string `json:"asks"` // [price, qty], low → high 从低到高
+}
+
+type reconResp struct {
+	OK         bool     `json:"ok"`
+	Mismatches []string `json:"mismatches"`
+}
+
 func toBalances(bs []ledger.Balance) []balanceJSON {
 	out := make([]balanceJSON, 0, len(bs)) // non-nil, so an empty list is [] not null 非 nil，空列表输出 [] 而不是 null
 	for _, b := range bs {
@@ -168,7 +186,7 @@ func (a *handlers) register(ctx context.Context, c *app.RequestContext) {
 		writeErr(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, map[string]string{"user_id": strconv.FormatInt(userID, 10), "api_key": apiKey})
+	c.JSON(http.StatusCreated, registerResp{UserID: strconv.FormatInt(userID, 10), APIKey: apiKey})
 }
 
 // ── POST /v1/faucet, GET /v1/balances ───────────────────────────────────────
@@ -429,7 +447,7 @@ func (a *handlers) book(ctx context.Context, c *app.RequestContext) {
 		}
 		return out
 	}
-	c.JSON(http.StatusOK, map[string]any{"bids": levels(view.Bids), "asks": levels(view.Asks)})
+	c.JSON(http.StatusOK, bookResp{Bids: levels(view.Bids), Asks: levels(view.Asks)})
 }
 
 // ── GET /v1/admin/reconciliation, GET /docs ─────────────────────────────────
@@ -446,7 +464,7 @@ func (a *handlers) recon(ctx context.Context, c *app.RequestContext) {
 	if mismatches == nil {
 		mismatches = []string{} // [] rather than null 输出 [] 而不是 null
 	}
-	c.JSON(http.StatusOK, map[string]any{"ok": rep.OK, "mismatches": mismatches})
+	c.JSON(http.StatusOK, reconResp{OK: rep.OK, Mismatches: mismatches})
 }
 
 // docs serves the hand-written docs/openapi.yaml, embedded at build time. docs 返回编译时嵌入的 openapi.yaml。
