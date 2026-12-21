@@ -255,7 +255,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
 ```ts
 // web/lib/queries.ts (illustrative)
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, retryTransient } from "./api";
+import { api, retryPlaceOrder, retryTransient } from "./api";
 import type { Id, PlaceOrderInput } from "./types";
 
 const POLL = { refetchInterval: 1000 } as const;   // TECH-SPEC §10: poll every second
@@ -320,7 +320,7 @@ export function usePlaceOrder() {
   return useMutation({
     // the key comes IN with the variables, so every retry reuses it
     mutationFn: (v: { input: PlaceOrderInput; idempotencyKey: string }) => api.placeOrder(v.input, v.idempotencyKey),
-    retry: retryTransient,                 // safe only because the key is fixed per click
+    retry: retryPlaceOrder,                // same key per click; never retries BUSY (that order is already rejected) 同一次点击同一个键；BUSY 不重试（那张单已被拒）
     onSuccess: () => refreshAfterWrite(qc),
   });
 }
