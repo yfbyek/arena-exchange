@@ -1,9 +1,6 @@
 package engine
 
-import (
-	"slices"
-	"sort"
-)
+import "slices"
 
 // Level is one price on one side of the book: every resting order at that price, queued by order ID
 // (smallest = oldest = first to fill). TECH-SPEC §5.1.
@@ -42,32 +39,34 @@ func (b *Book) levels(side Side) *[]*Level {
 	return &b.Asks
 }
 
-// rest puts an order that did not fully match into the book. Priority is (price, order ID):
-// find or create the price level with a binary search, then insert by ID inside the level.
-// It does not match, emit events or change Remaining. Used after matching (§5.3) and by recovery (§5.4).
-// rest 把没有完全成交的订单放进订单簿。优先级是（价格，订单号）：先二分查找（或新建）价格档，再在档内按订单号插入。
-// 它不撮合、不发事件、不改 Remaining。撮合之后（§5.3）和启动恢复（§5.4）都调用它。
+// rest puts an order that did not fully match into the book. Priority is (price, order ID).
+// It does not match, emit events or change Remaining. Used after matching (§5.3) and by recovery (Load, §5.4).
+// rest 把没有完全成交的订单放进订单簿。优先级是（价格，订单号）。它不撮合、不发事件、不改 Remaining。
+// 撮合之后（§5.3）和启动恢复（Load，§5.4）都调用它。
+//
+// TODO(owner): write this body (plan Task O2; read docs/learn/03-goroutines-channels.md §8–§10 first).
+// TODO(owner)：写这个函数体（计划 Task O2；先读 docs/learn/03-goroutines-channels.md 第 8–10 节）。
+//
+// Hints 提示:
+//  1. Pick the side with b.levels(o.Side): it returns a pointer to b.Bids or b.Asks, so you can assign
+//     the new slice back. 用 b.levels(o.Side) 选边：它返回 b.Bids 或 b.Asks 的指针，插入后能把新切片写回去。
+//  2. Find the level with sort.Search (add "sort" to the imports). Asks run low → high: predicate
+//     "level price >= my price". Bids run high → low: flip it so it is still false-then-true.
+//     用 sort.Search 找价格档（import 里加 "sort"）。卖档从低到高，条件是「档价 >= 我的价」；买档从高到低，条件要反过来，仍然先假后真。
+//  3. Found (i < len && price equal)? use it. Not found? slices.Insert a new &Level{Price: o.Price} at i.
+//     找到就用那一档；没找到就在 i 处 slices.Insert 一个新的 &Level{Price: o.Price}。
+//  4. Inside the level keep Orders sorted by ID: a second sort.Search on ID. Usually that lands at the end
+//     (an append), but a smaller ID that arrives late must go in front of bigger ones.
+//     档内按订单号排序：在 ID 上再做一次 sort.Search。通常落在末尾（就是追加），但晚到的小号要插到大号前面。
+//  5. Register the pointer o (not a copy) in b.byID. 把指针 o（不是副本）登记进 b.byID。
+//
+// Tests to make pass 要通过的测试: go test ./internal/engine/ -race -count=1
+// — TestRestSortsLevels, TestRestSamePriceOrdersByID (direct), then every engine test that rests an order:
+// TestRemoveDropsEmptyLevel, TestViewAggregatesAndCapsDepth, TestPriceTimePriority, TestTradesAtMakerPrice,
+// TestPartialFillRests, TestTakerSweepsLevels, TestCancelEmitsEvent, TestCancelOtherUserNotFound,
+// TestSelfTradeCancelsTaker, TestDeterminism, TestPropertyNeverCrossed, TestLoadDoesNotMatch.
 func (b *Book) rest(o *Order) {
-	levels := b.levels(o.Side)
-	// Find the first level that is "not better" than o.Price. Bids run high → low, so the predicate is
-	// price <= mine; asks run low → high, so price >= mine. Both are false-then-true, as sort.Search needs.
-	// 找第一个「不优于」o.Price 的档。买档从高到低，条件是 价格 <= 我的价；卖档从低到高，条件是 价格 >= 我的价。两者都是先假后真，符合 sort.Search 的要求。
-	i := sort.Search(len(*levels), func(i int) bool {
-		if o.Side == Buy {
-			return (*levels)[i].Price <= o.Price
-		}
-		return (*levels)[i].Price >= o.Price
-	})
-	if i == len(*levels) || (*levels)[i].Price != o.Price {
-		*levels = slices.Insert(*levels, i, &Level{Price: o.Price})
-	}
-	lvl := (*levels)[i]
-	// Insert after every smaller ID. IDs usually arrive increasing, so j == len and this is an append;
-	// a smaller ID that arrives late (two HTTP goroutines racing) goes in front of the bigger ones.
-	// 插在所有更小订单号之后。订单号通常递增到达，此时 j == len，就是追加；晚到的小号（两个 HTTP goroutine 赛跑）插到大号前面。
-	j := sort.Search(len(lvl.Orders), func(j int) bool { return lvl.Orders[j].ID > o.ID })
-	lvl.Orders = slices.Insert(lvl.Orders, j, o)
-	b.byID[o.ID] = o
+	panic("TODO(owner): implement rest")
 }
 
 // remove takes an order out of the book and drops its level if that was the last order.
