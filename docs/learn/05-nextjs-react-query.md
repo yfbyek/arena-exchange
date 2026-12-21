@@ -548,3 +548,20 @@ export function previewTotal(price: string, qty: string): string {
 | form inputs 表单输入 | controlled: `value={s} onChange={e => setS(e.target.value)}`, `inputMode="decimal"` |
 | render a list 渲染列表 | `items.map(x => <Row key={x.id} … />)`, never index keys for live data |
 | scoped styles 局部样式 | `import styles from "./x.module.css"` → `className={styles.panel}` |
+
+---
+
+## How our code does it 我们的代码怎么做
+
+Installed 实际版本: Next.js 16.5.3 (Turbopack, App Router), React 19.3, TanStack Query 5.108, TypeScript 5.9 — see `web/package.json`.
+
+- [`web/next.config.ts`](../../web/next.config.ts): the §4 rewrite `/api/:path*` → `http://localhost:8080/v1/:path*`; `cacheComponents`/`partialPrefetching` are create-next-app 16 defaults, `devIndicators: false` only hides the dev badge. §4 的 rewrite；另两项是脚手架默认值。
+- [`web/lib/types.ts`](../../web/lib/types.ts): §5's types, field-for-field from `docs/openapi.yaml`; `OrderStatus` also has `rejected`, `client_order_id` is `string | null`. 字段照 openapi，多了 `rejected` 状态。
+- [`web/lib/api.ts`](../../web/lib/api.ts): §6's `apiFetch` + `ApiError`; names follow the plan (`api.cancel(id)`, `api.book(depth)`). It sends through `send()`, which is `fetch` or, when `NEXT_PUBLIC_MOCK=1`, `mockFetch` from a dynamic `import("./mock")`, so a real-API build never ships the mock. 请求经 `send()` 发出：真 `fetch` 或 mock，真接口构建里没有 mock 代码。
+- [`web/lib/mock.ts`](../../web/lib/mock.ts): an in-memory exchange that returns real `Response` objects with the API's codes and error format (EMAIL_TAKEN, FAUCET_ALREADY_CLAIMED, INVALID_TICK, INSUFFICIENT_FUNDS, ORDER_NOT_OPEN…). Money is BigInt ticks × lots (TECH-SPEC §2.2), state is kept in `localStorage`, and a market maker (`mm`) refills the book every 1.5 s. 内存交易所：错误码和格式都和接口一样，金额用 BigInt，状态存 localStorage，做市商每 1.5 秒补单。
+- [`web/lib/queries.ts`](../../web/lib/queries.ts): §7.3–7.4 as written (`POLL`, `apiKey` in every private `queryKey`, `refreshAfterWrite` over `balances/orders/book/trades`), plus `useMyTrades` (Exercise 1), `useRegister`, `useFaucet`. 和 §7 一样，外加练习 1 的 `useMyTrades`。
+- [`web/components/OrderForm.tsx`](../../web/components/OrderForm.tsx): §8's form with one addition. The key made in `onSubmit` is remembered in a `useRef` together with the request body. If that submit ends with an unknown outcome (network error, timeout, 5xx other than BUSY) and you click again with the same body, the same key is reused, so a manual retry can't create a second order either. Automatic retries use `retryPlaceOrder`, which skips BUSY: after BUSY the key already names a `rejected` order. §8 的表单，多了一步：结果未知时（网络错、超时、非 BUSY 的 5xx）记住这次的键，同样内容再点一次就沿用，手动重试也不会重复下单；自动重试跳过 BUSY，因为这个键下的订单已被拒。
+- [`web/app/trade/page.tsx`](../../web/app/trade/page.tsx): §10's page. The header is `components/KeyBar.tsx` (the plan's name for §10's `Header`) and the banner is `components/Banner.tsx`. Its `useEffect` awaits `runDemo()` from [`web/lib/demo.ts`](../../web/lib/demo.ts) before reading the key: `/trade?demo=1` (mock only) resets the mock and runs register → faucet → buy → sell through `api`, which is how [`docs/screenshots/trade-mock.png`](../screenshots/trade-mock.png) was taken. §10 的页面；`?demo=1` 只在 mock 下生效，用正常的 `api` 预置数据，截图就是这样拍的。
+- Styles: `app/globals.css` (§9's variables) + one `*.module.css` per component; `components/Panel.module.css` holds the shared `.table/.num/.bid/.ask/.error` classes. 样式：全局变量 + 每个组件一个 CSS Module。
+
+Run it 运行: `cd web && pnpm dev`, open `http://localhost:3000/trade?demo=1`, or register with any email. `NEXT_PUBLIC_MOCK=0 pnpm dev` switches to the Go API on :8080. 切到真接口用 `NEXT_PUBLIC_MOCK=0 pnpm dev`。
