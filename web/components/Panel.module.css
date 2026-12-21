@@ -1,0 +1,78 @@
+/* Shared look for every panel on /trade. 交易页所有面板共用的样式。 */
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  min-width: 0;
+}
+.title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+}
+/* tabular-nums: every digit has the same width, so prices line up in columns. 数字等宽，价格上下对齐。 */
+.num {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.bid {
+  color: var(--green);
+}
+.ask,
+.error {
+  color: var(--red);
+}
+.error {
+  font-size: 13px;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+.muted {
+  color: var(--muted);
+}
+.button {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.button:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+.button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* Number tables: first column left, the rest right-aligned, digits lined up. 数字表格：第一列左对齐，其余右对齐。 */
+.table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.table th {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  text-align: right;
+  padding: 2px 0 6px;
+}
+.table td {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  padding: 3px 0;
+}
+.table th:first-child,
+.table td:first-child {
+  text-align: left;
+}

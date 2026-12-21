@@ -1,0 +1,60 @@
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.side {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.buyOn {
+  border-color: var(--green);
+  color: var(--green);
+}
+.sellOn {
+  border-color: var(--red);
+  color: var(--red);
+}
+.field {
+  display: grid;
+  grid-template-columns: 52px 1fr;
+  align-items: center;
+  gap: 8px;
+}
+.input {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.submit {
+  border: none;
+  border-radius: 6px;
+  padding: 8px;
+  font-weight: 600;
+  color: #000;
+  cursor: pointer;
+}
+.submit:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.submitBuy {
+  background: var(--green);
+}
+.submitSell {
+  background: var(--red);
+}

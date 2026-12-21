@@ -1,0 +1,10 @@
+/* td:first-child so this beats `.table td:first-child { text-align: left }` from Panel.module.css.
+   写 td:first-child，优先级才能盖过 Panel.module.css 的 `.table td:first-child`。 */
+tr.spread td:first-child {
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 6px 0;
+  border-top: 1px dashed var(--border);
+  border-bottom: 1px dashed var(--border);
+}

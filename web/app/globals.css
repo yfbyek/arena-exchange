@@ -1,0 +1,36 @@
+/* Global styles only: the dark theme as CSS variables + resets. Component styles live in *.module.css.
+   只放全局样式：深色主题变量和重置。组件样式放在各自的 *.module.css 里。 */
+:root {
+  color-scheme: dark; /* native inputs and scrollbars go dark too 原生输入框和滚动条也变深色 */
+  --bg: #0b0e11;
+  --panel: #151a21;
+  --panel-2: #1b2129;
+  --border: #232a33;
+  --text: #e6e8ea;
+  --muted: #8a939e;
+  --green: #16c784;
+  --red: #ea3943;
+  --warn: #f0b90b;
+  --accent: #3b82f6;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
