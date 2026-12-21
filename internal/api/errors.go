@@ -65,6 +65,7 @@ var errorMap = []struct {
 	{auth.ErrEmailTaken, http.StatusConflict, "EMAIL_TAKEN"},
 	{ledger.ErrFaucetClaimed, http.StatusConflict, "FAUCET_ALREADY_CLAIMED"},
 	{ledger.ErrOrderNotOpen, http.StatusConflict, "ORDER_NOT_OPEN"},
+	{ledger.ErrInvalidOrder, http.StatusBadRequest, "INVALID_REQUEST"}, // ledger's own re-check 账本自己的二次校验
 	{ledger.ErrClientOrderIDTaken, http.StatusConflict, "CLIENT_ORDER_ID_TAKEN"},
 	{ledger.ErrInsufficientFunds, http.StatusUnprocessableEntity, "INSUFFICIENT_FUNDS"},
 	{errBusy, http.StatusServiceUnavailable, "BUSY"},

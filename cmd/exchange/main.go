@@ -66,6 +66,17 @@ func run() int {
 	defer db.Close() // runs last, after the settler has stopped 最后执行，此时结算已经停了
 
 	l := ledger.New(db)
+
+	// ID floor: NewID only remembers IDs issued in this process. After a restart (or if the clock moved
+	// back) it could reissue an ID already stored, so start above the largest order/trade ID in MySQL.
+	// ID 下限：NewID 只记得本进程发过的 ID。重启后（或时钟回拨）可能发出库里已有的 ID，所以从库里最大的订单/成交 ID 之上开始。
+	maxID, err := l.MaxID(context.Background())
+	if err != nil {
+		slog.Error("read max id", "err", err)
+		return 1
+	}
+	ids.EnsureAbove(maxID)
+
 	eng := engine.New(ids.NewID, channelBuffer, channelBuffer)
 
 	// Recovery (TECH-SPEC §5.4): MySQL is the source of truth. Every accepted, still-open order goes back
