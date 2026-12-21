@@ -89,6 +89,7 @@ export type ErrorCode =
   | "EMAIL_TAKEN"
   | "FAUCET_ALREADY_CLAIMED"
   | "ORDER_NOT_OPEN"
+  | "CLIENT_ORDER_ID_TAKEN"
   | "INSUFFICIENT_FUNDS"
   | "BUSY"
   | "TIMEOUT"

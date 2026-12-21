@@ -5,3 +5,4 @@ web/.next/
 *.reference.go.txt
 .DS_Store
 coverage.out
+loadtest/summary.json

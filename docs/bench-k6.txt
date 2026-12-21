@@ -1,0 +1,129 @@
+k6 load test of POST /v1/orders (PRD F13) — raw k6 summaries, copied unedited below.
+k6 压测 POST /v1/orders（PRD F13）的原始输出，下面原样复制。
+
+Date:     2026-12-21 (runs at 17:58 and 17:59 +08)
+Machine:  Apple M4 Pro, 14 cores, 25769803776 bytes RAM (24 GiB), macOS 27.2.1
+Docker:   OrbStack VM, 14 CPUs, 12598894592 bytes (11.7 GiB); MySQL 8.0.46 (innodb_flush_log_at_trx_commit=1, sync_binlog=1, buffer pool 128 MiB default)
+Go:       go version go1.26.5 darwin/arm64
+k6:       k6 v2.3.0 (commit/devel, go1.27.1, darwin/arm64)
+Setup:    k6, the API and MySQL on the same machine (no network hop; k6 shares the CPU with the system under test)
+Build:    go build -o bin/exchange ./cmd/exchange (no -race, no debugger); default INFO access log, one line per request, to a file
+Server:   HTTP_ADDR=:18090 ./bin/exchange, engine/settler channel buffers 4096, fresh `arena` database before each run
+Script:   loadtest/orders.js — setup() registers 200 users and claims the faucet for each (10,000 USDT + 1 BTC);
+          200 VUs × 60 s closed loop, VU n uses user n; limit orders of 0.0001 BTC (1 lot) on the 0.01 tick,
+          a fresh Idempotency-Key per request. Latency = validation + one MySQL transaction (hold + order row
+          + outbox) + hand-off to the engine; matching and settlement happen after the response.
+          k6's "/s" rates divide by the whole run including setup() (~3 s), so they are slightly low.
+Smoke:    20 s × 50 VUs runs of both modes first (not kept); the crossing smoke run already showed 503 BUSY.
+
+======================================================================================================
+Run 1: CROSS=0 — bids 49,900.00–49,999.99, asks 50,000.01–50,100.00, nothing crosses (order acceptance only)
+Command:  k6 run -e CROSS=0 loadtest/orders.js
+======================================================================================================
+     execution: local
+        script: loadtest/orders.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 200 max VUs, 1m30s max duration (incl. graceful stop):
+              * default: 200 looping VUs for 1m0s (gracefulStop: 30s)
+
+  █ THRESHOLDS 
+    http_req_duration{name:place_order}
+    ✗ 'p(95)<200' p(95)=278.7ms
+    http_req_failed{name:place_order}
+    ✓ 'rate<0.01' rate=0.00%
+    http_reqs{name:place_order}
+    ✓ 'count>0' count=114635
+  █ TOTAL RESULTS 
+    checks_total.......: 229270  3636.36577/s
+    checks_succeeded...: 100.00% 229270 out of 229270
+    checks_failed......: 0.00%   0 out of 229270
+    ✓ status is 201
+    ✓ not out of play money (422)
+    HTTP
+    http_req_duration..............: avg=104.36ms min=2ms     med=79.6ms  p(90)=200.75ms p(95)=278.44ms p(99)=452.2ms  max=1.09s
+      { expected_response:true }...: avg=104.36ms min=2ms     med=79.6ms  p(90)=200.75ms p(95)=278.44ms p(99)=452.2ms  max=1.09s
+      { name:place_order }.........: avg=104.7ms  min=10.77ms med=79.81ms p(90)=201.16ms p(95)=278.7ms  p(99)=452.72ms max=1.09s
+    http_req_failed................: 0.00%  0 out of 115035
+      { name:place_order }.........: 0.00%  0 out of 114635
+    http_reqs......................: 115035 1824.527136/s
+      { name:place_order }.........: 114635 1818.182885/s
+    EXECUTION
+    iteration_duration.............: avg=104.76ms min=10.8ms  med=79.86ms p(90)=201.23ms p(95)=278.78ms p(99)=452.8ms  max=1.09s
+    iterations.....................: 114635 1818.182885/s
+    vus............................: 12     min=0           max=200
+    vus_max........................: 200    min=200         max=200
+    NETWORK
+    data_received..................: 41 MB  657 kB/s
+    data_sent......................: 31 MB  495 kB/s
+running (1m03.0s), 000/200 VUs, 114635 complete and 0 interrupted iterations
+default ✓ [ 100% ] 200 VUs  1m0s
+time="2026-12-21T17:59:05+08:00" level=error msg="thresholds on metrics 'http_req_duration{name:place_order}' have been crossed"
+
+After run 1:  DB_DSN='root:root@tcp(127.0.0.1:3307)/arena?parseTime=true&loc=UTC' go run ./cmd/recon
+{
+  "ok": true,
+  "mismatches": []
+}
+
+======================================================================================================
+Run 2: CROSS=1 (default) — both sides random in 49,900.00–50,100.00, orders cross often (matching + settlement)
+Command:  k6 run loadtest/orders.js
+======================================================================================================
+     execution: local
+        script: loadtest/orders.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 200 max VUs, 1m30s max duration (incl. graceful stop):
+              * default: 200 looping VUs for 1m0s (gracefulStop: 30s)
+
+  █ THRESHOLDS 
+    http_req_duration{name:place_order}
+    ✗ 'p(95)<200' p(95)=514.65ms
+    http_req_failed{name:place_order}
+    ✗ 'rate<0.01' rate=73.10%
+    http_reqs{name:place_order}
+    ✓ 'count>0' count=59213
+  █ TOTAL RESULTS 
+    checks_total.......: 118426 1915.338469/s
+    checks_succeeded...: 63.44% 75137 out of 118426
+    checks_failed......: 36.55% 43289 out of 118426
+    ✗ status is 201
+      ↳  26% — ✓ 15924 / ✗ 43289
+    ✓ not out of play money (422)
+    HTTP
+    http_req_duration..............: avg=201.45ms min=2.13ms  med=155.1ms  p(90)=392.21ms p(95)=513.68ms p(99)=828.95ms max=2.23s
+      { expected_response:true }...: avg=115.23ms min=2.13ms  med=75.75ms  p(90)=184.36ms p(95)=270.72ms p(99)=1.22s    max=2.23s
+      { name:place_order }.........: avg=202.78ms min=10.87ms med=155.96ms p(90)=393.26ms p(95)=514.65ms p(99)=829.5ms  max=2.23s
+    http_req_failed................: 72.61% 43289 out of 59613
+      { name:place_order }.........: 73.10% 43289 out of 59213
+    http_reqs......................: 59613  964.138552/s
+      { name:place_order }.........: 59213  957.669234/s
+    EXECUTION
+    iteration_duration.............: avg=202.87ms min=10.92ms med=156.02ms p(90)=393.32ms p(95)=514.88ms p(99)=829.56ms max=2.23s
+    iterations.....................: 59213  957.669234/s
+    vus............................: 200    min=0              max=200
+    vus_max........................: 200    min=200            max=200
+    NETWORK
+    data_received..................: 19 MB  306 kB/s
+    data_sent......................: 16 MB  261 kB/s
+running (1m01.8s), 000/200 VUs, 59213 complete and 0 interrupted iterations
+default ✓ [ 100% ] 200 VUs  1m0s
+time="2026-12-21T18:00:19+08:00" level=error msg="thresholds on metrics 'http_req_duration{name:place_order}, http_req_failed{name:place_order}' have been crossed"
+
+Server side for run 2 (access log, POST /v1/orders): 15924 × 201, 43289 × 503 BUSY.
+What happened: the single settler goroutine applies one SettleTrade transaction per trade. It fell behind,
+the 4096-event channel filled, the engine blocked on it, its 4096-command channel filled, and the API
+answered 503 BUSY and released the hold at once (TECH-SPEC §8 backpressure; those orders are 'rejected').
+A 503 is not a cheap failure: the hold transaction has already committed and the release is a second
+transaction before the answer, so p50 of all requests is 156 ms vs 76 ms for the 201s (expected_response:true).
+Settler throughput, from the trades table (SELECT COUNT(*) every 10 s, after k6 stopped):
+  18:00:25 1325 · 18:00:35 2517 · 18:00:45 3797 · 18:00:56 5189 · 18:01:06 6229 · 18:01:16 6229 (drained)
+  → ~120–140 trades/s once it had MySQL to itself; only 1325 had settled 6 s after k6 stopped.
+  6229 trades total, first 09:59:19.38 UTC, last 10:01:03.91 UTC; orders: 12458 filled, 3462 new, 4 cancelled, 43289 rejected.
+
+After run 2 (settler drained):  go run ./cmd/recon
+{
+  "ok": true,
+  "mismatches": []
+}

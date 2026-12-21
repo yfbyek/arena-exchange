@@ -1,8 +1,10 @@
 import type { NextConfig } from "next";
 
-// Where the Go API listens in dev (TECH-SPEC §7, §10).
-// Go 接口在开发环境的地址（TECH-SPEC §7、§10）。
-const API_ORIGIN = "http://localhost:8080";
+// Where the Go API listens (TECH-SPEC §7, §10). Override with API_ORIGIN, e.g. to run the API on
+// another port: `API_ORIGIN=http://localhost:18090 pnpm dev`. Read when the Next server starts.
+// Go 接口的地址（TECH-SPEC §7、§10）。可用 API_ORIGIN 覆盖，比如接口跑在别的端口时：
+// `API_ORIGIN=http://localhost:18090 pnpm dev`。在 Next 服务器启动时读取。
+const API_ORIGIN = process.env.API_ORIGIN ?? "http://localhost:8080";
 
 /**
  * Next.js config. The browser only ever calls same-origin `/api/...`; the Next server forwards it to the

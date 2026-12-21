@@ -2,10 +2,170 @@
 
 > ⚠️ **Demo — no real funds.** Play money only: no real deposits, withdrawals, trading or gambling.
 
-A demo crypto exchange (BTC-USDT) built to show a **correct, concurrent money system front to back**:
-a double-entry MySQL ledger with idempotency and holds, an in-memory single-writer matching engine,
-a Hertz HTTP API and a Next.js trading page. Work in progress: see `docs/PRD.md` and `docs/TECH-SPEC.md`.
+A small crypto exchange (one market, BTC-USDT, limit orders only) built to show a **correct, concurrent money
+system from the database to the browser**: a double-entry MySQL ledger with holds and idempotency keys, an
+in-memory single-writer matching engine, a Go HTTP API (Hertz) and a Next.js trading page. Every balance change
+is one database transaction whose entries sum to zero, and a reconciliation job proves the books still balance
+after tests, end-to-end runs and load tests.
+
+![Two users trading against the real API: order book, balances, a partly filled sell and the seller's fees](docs/screenshots/trade-live.png)
+
+*The `/trade` page on the real API: the seller's view after two crossing trades (one full, one partial), with
+the 0.1% fee taken from the USDT received.*
+
+## Architecture
+
+One Go process with clear package boundaries (TECH-SPEC §1). Each package could become its own service later.
+
+```
+ Browser (Next.js /trade, polls every 1 s)
+        │  REST JSON  /api/*  ──(Next dev rewrite)──►  :8080/v1/*
+        ▼
+ ┌─────────────────────────── cmd/exchange (one Go process) ───────────────────────────┐
+ │                                                                                     │
+ │  internal/api (Hertz)                                                               │
+ │   request-id → access log (redacted) → auth → handler                               │
+ │      │ place order: ledger.PlaceOrder (tx) ──► then send PlaceCmd                   │
+ │      │ cancel / book: send CancelCmd / SnapshotCmd (with a reply channel)           │
+ │      ▼                                                                              │
+ │  internal/engine  ── one goroutine owns the order book ──                           │
+ │      │ emits events in order: Trade, Cancelled                                      │
+ │      ▼  (one channel)                                                               │
+ │  settler goroutine ──► ledger.SettleTrade / ledger.ReleaseHold (tx)                 │
+ │                                                                                     │
+ │  internal/ledger  ── every money change, raw SQL, one DB transaction each ──        │
+ └──────────────────────────────────────────┬──────────────────────────────────────────┘
+                                            ▼
+                             MySQL 8.0 (Docker, host port 3307)
+```
+
+| Component | Why it exists |
+|---|---|
+| `pkg/money` | Amounts are `int64` in the smallest unit (USDT 6 dp, BTC 8 dp) with exact parse/format, so no float ever touches money. |
+| `internal/ledger` | The only code allowed to change a balance: each operation is one transaction (journal + entries + balances + business rows + outbox), so money moves atomically and can be audited. |
+| `internal/engine` | Price-time matching in one goroutine with no DB, clock or I/O: no locks, deterministic, testable without Docker, and fast. |
+| `internal/settler` | Applies the engine's events to the ledger strictly in order, retrying until they succeed, so the engine never waits for MySQL and no event is skipped. |
+| `internal/api` | HTTP routes, validation and one error format (`{"error":{code,message,request_id}}`): where requests become ledger calls and engine commands. |
+| `internal/auth` | API-key registration and lookup; only the SHA-256 hash of a key is stored. |
+| `cmd/exchange` | Wiring, startup recovery (open orders are reloaded from MySQL into the book before HTTP opens) and graceful shutdown. |
+| `cmd/recon` | Reconciliation from the command line; exits 1 if the books don't balance, so it can gate a script. |
+| `web/` | The `/trade` page: every number on it comes from the API; the browser only formats strings. |
+
+## Money correctness
+
+How each rule is enforced, and the test that proves it (Go tests run against a real MySQL, with `-race`).
+
+| Rule | How | Proven by |
+|---|---|---|
+| **Double-entry, with genesis** | Every operation writes a journal whose entries sum to zero per asset. Play money is issued once from a `genesis` account, the only account allowed below zero; its negative balance equals the money in the system. | `TestEntriesSumZero`, `TestResetRestoresSeed`, `TestSettleWorkedExample` (every number of TECH-SPEC §3.3c) |
+| **Integer units, tick × lot** | Price must be a multiple of the 0.01 tick and qty of the 0.0001 lot, so `quote = (price/10_000) × (qty/10_000)` is exact and can't overflow `int64` (naive `price × qty` would). The fee is 10 bps, rounded down. JSON carries decimal strings. | `TestQuote`, `TestFee`, `TestParseRejects`, `TestValidate`, `TestPlaceOrderRejectsBadNumbers` |
+| **Idempotency keys** | `journals.idempotency_key` is UNIQUE and namespaced (`order:<user>:<key>`, `faucet:<user>:<date>`, `trade:<id>`, `release:<order>`). A retried order returns the original order and never holds twice; a trade settles exactly once. | `TestPlaceOrderIdempotent`, `TestPlaceOrderReplayDifferentBody`, `TestPlaceOrderKeysAreNamespaced`, `TestFaucetOncePerDay`, `TestSettleIdempotent`, `TestReleaseHoldIdempotent` |
+| **Row locks, no double spend** | A hold is one conditional `UPDATE … SET available = available - ? WHERE available >= ?`: check and debit in one locked statement, no read-then-write gap. 100 concurrent holds of 1 on a balance of 50 → exactly 50 succeed. | `TestConcurrentHolds`, `TestPlaceOrderRollsBackOnInsufficient` |
+| **Lock ordering, no deadlocks** | Settlement locks account rows in ascending `account_id`, then the two order rows in ascending id; release uses the same accounts-then-orders order. A rare InnoDB deadlock in `PlaceOrder` is retried once. | `TestReconCleanAfterBurst` (8 goroutines placing and settling at once), `TestRetryOnDeadlock` |
+| **Reconciliation** | Five checks in one read-only snapshot: entries = balances per account and bucket; Σ entries = 0 per asset; `held` = what open orders still hold; every entry's account exists with the same asset; every journal balances on its own. Exposed as `make recon` and `GET /v1/admin/reconciliation`. | `TestReconCleanAfterBurst` (100 users, 1,000 random crossing pairs), `TestReconDetectsTamper`, `TestReconDetectsUnbalancedEntries`, `TestReconDetectsWrongAssetAndOrphanEntries`, `TestReconDetectsUnbalancedJournal` |
+| **Defence-in-depth trade validation** | `SettleTrade` locks both orders and checks the engine's trade against MySQL (sides, users, limit price, both open, price between the limits, tick/lot, qty ≤ remaining) before moving money; any difference is `ErrTradeMismatch` and nothing moves. `PlaceOrder` re-validates its input even though the API already did. | `TestSettleRejectsMismatch`, `TestSettleReplayDifferentTrade`, `TestSettleRejectsFillOnCancelledOrder`, `TestPlaceOrderValidates` |
+| **Backpressure without losing money** | If the engine queue is full, the API answers 503 `BUSY` and releases the already-committed hold at once (order `rejected`). | `TestPlaceOrderBusyReleasesHold`, and the crossing load test below (43,289 BUSY answers, recon clean) |
+
+End to end, `make e2e` registers two users, crosses their orders over HTTP, checks every balance and fee,
+replays an Idempotency-Key, restarts the server (the resting order comes back) and requires recon to be clean.
+
+## Benchmarks
+
+Measured on 2026-12-21 on one laptop: **Apple M4 Pro, 14 cores, 24 GiB RAM**, macOS 27.2.1; MySQL 8.0.46 in
+Docker (OrbStack VM, 14 CPUs, 11.7 GiB; durable commits: `innodb_flush_log_at_trx_commit=1`, `sync_binlog=1`);
+Go 1.26.5; k6 v2.3.0. **k6, the API and MySQL ran on the same machine**, so k6 competes with the system for CPU
+and no request crosses a real network. API built with `go build` (no `-race`), default access log, fresh
+database per run. Raw output: [docs/bench-k6.txt](docs/bench-k6.txt), [docs/bench-engine.txt](docs/bench-engine.txt).
+
+**HTTP: `POST /v1/orders`** (k6 [`loadtest/orders.js`](loadtest/orders.js), 200 VUs, closed loop, 60 s; 200
+users, one per VU; 1-lot limit orders around 50,000; a fresh Idempotency-Key per request). Latency covers
+validation + one MySQL transaction (hold + order row + outbox) + hand-off to the engine; matching and
+settlement happen after the response.
+
+| Scenario | Orders/s | p50 | p95 | p99 | Errors | Recon after |
+|---|---|---|---|---|---|---|
+| `CROSS=0`: bids below, asks above 50,000, nothing trades | 1,818 | 79.81 ms | 278.7 ms | 452.72 ms | 0.00% | ok |
+| default: both sides random in 49,900–50,100, many trades | 957.67 | 155.96 ms | 514.65 ms | 829.5 ms | 73.10% (503 `BUSY`) | ok |
+
+What the numbers say:
+- Without trades, the ceiling is MySQL committing one durable transaction per order, not the engine.
+- With trades, the bottleneck is the **single settler**: one `SettleTrade` transaction per trade, measured at
+  ~120–140 trades/s once the load stopped. When it falls behind, the event and command channels fill, and the API
+  answers 503 `BUSY` and releases the hold (TECH-SPEC §8). The books stayed balanced: recon was clean after
+  6,229 trades and 43,289 rejected orders.
+- The `p(95)<200` threshold in the script is a target; it was not met in either run.
+
+**Matching engine** (`BenchmarkPlace`, random limit orders around a mid price, 3 runs each):
+
+| Path | ns/op | Orders/s |
+|---|---|---|
+| `book`: matcher called directly | 354.0–364.7 | 2,741,916–2,824,930 |
+| `channels`: through the command and event channels, like the exchange | 485.0–501.4 | 1,994,560–2,061,671 |
+
+## Quick start
+
+Needs Docker, Go 1.26, Node + pnpm (for the page) and k6 (for the load test).
 
 ```bash
-make up && make migrate && make test
+make up && make migrate && make test   # MySQL on :3307, schema into arena + arena_test (wipes them), all Go tests with -race
+make run                               # terminal 1: build and run the API on :8080
+make web                               # terminal 2: http://localhost:3000/trade (first time: cd web && pnpm install)
+make e2e                               # builds and starts its own server on :18080; needs an empty book (make migrate first)
 ```
+
+Open `/trade` in a normal and a private window to get two users: register, press Faucet (10,000 USDT + 1 BTC,
+once per UTC day) and cross a buy against a sell. `NEXT_PUBLIC_MOCK=1 make web` runs the page against an
+in-memory mock without Go or MySQL. Other targets: `make recon` (reconciliation report), `make loadtest`
+(k6 against `make run`; then `make recon`), `make lint`, `make help`. The API is described in
+[docs/openapi.yaml](docs/openapi.yaml) and served at `/v1/docs`.
+
+## Project layout
+
+```
+cmd/exchange/        the server: wiring, startup recovery, graceful shutdown
+cmd/recon/           reconciliation CLI
+internal/api/        Hertz routes, handlers, middleware, error codes
+internal/auth/       register + API-key lookup (hashed keys)
+internal/engine/     order book and matching (pure Go)
+internal/ledger/     accounts, faucet, place/settle/release, recon (raw SQL)
+internal/settler/    engine events → ledger, in order, with retry
+internal/ids/        time-ordered int64 IDs and event IDs, no external dependency
+internal/testdb/     test database connection and reset
+pkg/money/           Amount type, parse/format, tick/lot, quote, fee
+migrations/          001_init.sql: schema + seed (assets, system accounts, genesis issuance)
+deploy/              docker-compose.yml (MySQL 8.0)
+web/                 Next.js /trade page
+loadtest/            k6 script
+scripts/e2e.sh       end-to-end check with curl
+docs/                PRD, tech spec, OpenAPI, benchmark output, screenshots, learning notes
+```
+
+## Trade-offs and next steps
+
+Built in two days on purpose: a small system that can be explained line by line. Left out, roughly in order
+of value:
+
+- **Faster settlement.** One transaction per trade on one goroutine caps crossing flow at ~120–140 trades/s
+  here. Next: settle a batch of trades per transaction (keeping their order), then split settlement by account.
+- **WAL for the engine.** Recovery rebuilds the book from MySQL, so a trade matched but not yet settled at a
+  crash "never happened" (no money moved, but a user may have seen it). A write-ahead log of engine input fixes that.
+- **Kafka relay for the outbox.** Every money transaction already writes an outbox row; a relay that publishes
+  them is additive, with no change to money code.
+- **WebSocket push** instead of polling every second.
+- **Sharded engine:** one engine goroutine per market once there is more than one pair.
+- From the PRD's out-of-scope list: Redis, ClickHouse, games, a risk service, admin UI, Kubernetes, CI, real
+  market data, i18n, charts, passwords/sessions, market/IOC/post-only orders, more pairs; also a migration tool
+  (golang-migrate).
+
+## Docs
+
+- [docs/PRD.md](docs/PRD.md): what is built, for whom, and how each feature is accepted.
+- [docs/TECH-SPEC.md](docs/TECH-SPEC.md): how: money model, ledger, locking, engine, failure cases, API.
+- [docs/learn/](docs/learn/): seven learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
+  HTTP with Hertz and database/sql, Next.js + React Query, load testing with k6), each with exercises.
+
+`ledger.(*Ledger).ReleaseHold` and `engine.(*Book).rest` were written by the owner.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
