@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql" // registers the "mysql" driver 注册 mysql 驱动
+	"github.com/go-sql-driver/mysql"
 )
 
 // DefaultDSN points at the docker-compose MySQL (TECH-SPEC §11). 默认指向 docker-compose 起的 MySQL。
@@ -24,10 +24,18 @@ func Open(t testing.TB) *sql.DB {
 	if dsn == "" {
 		dsn = DefaultDSN
 	}
-	db, err := sql.Open("mysql", dsn)
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("parse TEST_DB_DSN: %v", err)
+	}
+	// Same driver mode as cmd/exchange's openDB, so a test fails where production would (e.g. a []byte
+	// sent to a JSON column). 和 cmd/exchange 的 openDB 用同样的驱动模式，生产会出的错测试里也会出（比如 []byte 写进 JSON 列）。
+	cfg.InterpolateParams = true
+	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
+	db := sql.OpenDB(connector)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
