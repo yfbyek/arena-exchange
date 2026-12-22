@@ -1,0 +1,12 @@
+# What `docker build .` (the API image) never needs: keeps the build context small and secrets out.
+# API 镜像（docker build .）用不到的东西：让构建上下文更小，也不把密钥带进去。
+.git
+.github
+.env
+bin/
+web/
+loadtest/
+docs/screenshots/
+docs/superpowers/
+coverage.out
+**/.DS_Store

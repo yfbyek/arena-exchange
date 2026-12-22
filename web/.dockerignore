@@ -1,0 +1,8 @@
+# What the web image never needs; node_modules and .next are rebuilt inside the image.
+# web 镜像用不到的东西；node_modules 和 .next 在镜像里重新生成。
+node_modules
+.next
+.env*
+Dockerfile
+.dockerignore
+**/.DS_Store

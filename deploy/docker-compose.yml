@@ -1,5 +1,11 @@
 # Local dependencies. Dev only: the root password is not a secret.
 # 本地依赖，仅开发用：root 密码不是机密。
+#
+# `make up` starts only `mysql` (services without a profile). `make demo` adds the `full` profile, which
+# also builds and starts `api` and `web`, so the whole stack runs with one command.
+# Host ports can be moved with MYSQL_PORT / API_PORT / WEB_PORT (defaults 3307 / 8080 / 3000).
+# `make up` 只启动 mysql（没有 profile 的服务）。`make demo` 加上 full 这个 profile，会再构建并启动 api 和 web，
+# 一条命令跑起整套系统。宿主机端口可以用 MYSQL_PORT / API_PORT / WEB_PORT 改（默认 3307 / 8080 / 3000）。
 services:
   mysql:
     image: mysql:8.0
@@ -8,12 +14,65 @@ services:
       MYSQL_DATABASE: arena
     # Loopback only: other machines on the network can't reach this dev DB. Host 3306 is often taken.
     # 只绑本机回环地址，局域网里的其他机器连不上；本机 3306 常被占用，所以用 3307。
-    ports: ["127.0.0.1:3307:3306"]
-    volumes: [mysql-data:/var/lib/mysql]
+    ports: ["127.0.0.1:${MYSQL_PORT:-3307}:3306"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # On the FIRST start of an empty volume only, the image runs these .sql files into MYSQL_DATABASE
+      # (arena), so `make demo` on a fresh clone has the schema without `make migrate`. On an existing
+      # volume they are ignored; `make migrate` still drops and recreates both databases as before.
+      # 只在空数据卷**第一次**启动时，镜像会把这些 .sql 执行进 MYSQL_DATABASE（arena），所以新克隆的仓库
+      # 直接 `make demo` 就有表，不用 `make migrate`。已有数据卷时会被忽略；`make migrate` 照旧删库重建两个库。
+      - ../migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
+      # TCP ping: during first-start init the server listens on a socket only, so this stays unhealthy
+      # until the schema is in. 走 TCP：首次初始化时服务器只开 socket，所以建完表之前一直不健康。
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
       interval: 2s
       timeout: 3s
       retries: 30
+      start_period: 60s # first init can take longer than retries × interval 首次初始化可能更久
+
+  # The Go API (Dockerfile at the repo root). Only with `--profile full` (make demo).
+  # Go 接口（仓库根目录的 Dockerfile）。只在 `--profile full`（make demo）时启动。
+  api:
+    profiles: [full]
+    build:
+      context: ..
+    environment:
+      # "mysql" is the service name: containers in one compose project reach each other by name.
+      # "mysql" 是服务名：同一个 compose 项目里的容器用服务名互相访问。
+      DB_DSN: root:root@tcp(mysql:3306)/arena?parseTime=true&loc=UTC
+      HTTP_ADDR: ":8080" # every interface inside the container 容器内听所有网卡
+      # Not hardcoded: empty means the dev default with a warning (cmd/exchange). Set ADMIN_KEY to change it.
+      # 不写死：为空时用开发默认值并打印警告（见 cmd/exchange）。要换就设置 ADMIN_KEY。
+      ADMIN_KEY: ${ADMIN_KEY:-}
+    ports: ["127.0.0.1:${API_PORT:-8080}:8080"]
+    depends_on:
+      mysql:
+        condition: service_healthy # start only after MySQL answers 等 MySQL 能应答再启动
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/v1/docs"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # The Next.js page (web/Dockerfile). Its /api/* rewrite targets http://api:8080, fixed at build time.
+  # Next.js 页面（web/Dockerfile）。它的 /api/* 代理指向 http://api:8080，在构建时写定。
+  web:
+    profiles: [full]
+    build:
+      context: ../web
+      args:
+        API_ORIGIN: http://api:8080
+    ports: ["127.0.0.1:${WEB_PORT:-3000}:3000"]
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/trade"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
 volumes:
   mysql-data:

@@ -2,21 +2,28 @@
 # 项目快捷命令，`make help` 列出全部。
 COMPOSE := docker compose -f deploy/docker-compose.yml
 MYSQL   := $(COMPOSE) exec -T -e MYSQL_PWD=root mysql mysql -uroot
+# The `full` profile adds the api and web containers (make demo). 加上 full 这个 profile 才会带上 api 和 web 容器。
+FULL    := $(COMPOSE) --profile full
 
-.PHONY: help up down migrate run build web test lint recon e2e loadtest
+.PHONY: help up down demo demo-down migrate run build web test lint recon e2e loadtest
 
 help:     ## list targets 列出命令
-	@grep -E "^[a-z0-9]+:.*##" $(MAKEFILE_LIST) | sed "s/:.*##/ —/"
+	@grep -E "^[a-z0-9-]+:.*##" $(MAKEFILE_LIST) | sed "s/:.*##/ —/"
 up:       ## start MySQL and wait until healthy 启动 MySQL 并等待就绪
 	$(COMPOSE) up -d --wait
-down:     ## stop MySQL (data kept) 停止 MySQL（数据保留）
-	$(COMPOSE) down
+down:     ## stop MySQL, and the demo containers if running (data kept) 停止 MySQL 和 demo 容器（数据保留）
+	$(FULL) down   # with the profile, so api/web don't keep the network busy 带上 profile，api/web 才不会占着网络
+demo:     ## one command: MySQL + API + web in Docker, http://localhost:3000/trade 一条命令跑起整套
+	$(FULL) up -d --build --wait
+	@echo "Arena Exchange: http://localhost:$${WEB_PORT:-3000}/trade  (API: http://localhost:$${API_PORT:-8080}/v1/docs)"
+demo-down: ## stop everything make demo started (data kept) 停止 demo（数据保留）
+	$(FULL) down
 migrate:  ## DROP + recreate arena and arena_test, apply schema (wipes data!) 重建两个库（会清空数据）
 	@for db in arena arena_test; do \
 	  echo "DROP DATABASE IF EXISTS $$db; CREATE DATABASE $$db;" | $(MYSQL) && \
 	  $(MYSQL) $$db < migrations/001_init.sql && echo "migrated $$db" || exit 1; \
 	done
-run:      ## build and run the exchange on :8080 编译并运行
+run:      ## build and run the exchange on 127.0.0.1:8080 编译并运行
 	go build -o bin/exchange ./cmd/exchange && ./bin/exchange
 build:    ## compile everything 编译全部
 	go build ./...
