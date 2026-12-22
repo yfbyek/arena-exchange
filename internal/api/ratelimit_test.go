@@ -1,0 +1,328 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/cloudwego/hertz/pkg/app/server"
+	"github.com/cloudwego/hertz/pkg/common/ut"
+	"github.com/stretchr/testify/require"
+)
+
+// fakeClock is a clock the test moves by hand, so refill is exact and no test sleeps.
+// fakeClock 是测试手动拨动的时钟，补令牌的数量是精确的，测试也不用 sleep。
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{t: time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+// ── the bucket itself (no database) 桶本身（不需要数据库）────────────────────
+
+func TestLimiterBurstThenReject(t *testing.T) {
+	clock := newFakeClock()
+	l := NewLimiter(RateLimit{Rate: 1, Burst: 3}, clock.now)
+	for i := range 3 {
+		ok, _ := l.Allow("u1")
+		require.True(t, ok, "request %d is within the burst 第 %d 个请求在突发额度内", i+1, i+1)
+	}
+	ok, wait := l.Allow("u1")
+	require.False(t, ok)
+	require.Equal(t, time.Second, wait) // 1 token at 1/s 每秒 1 个，差 1 个
+}
+
+func TestLimiterRefillsOverTime(t *testing.T) {
+	clock := newFakeClock()
+	l := NewLimiter(DefaultOrderLimit, clock.now) // 20/s, burst 40
+	for range 40 {
+		ok, _ := l.Allow("u1")
+		require.True(t, ok)
+	}
+	ok, wait := l.Allow("u1")
+	require.False(t, ok)
+	require.Equal(t, 50*time.Millisecond, wait) // one token every 1/20 s 每 1/20 秒一个令牌
+
+	clock.advance(49 * time.Millisecond) // 0.98 of a token: still not enough 0.98 个令牌：还不够
+	ok, wait = l.Allow("u1")
+	require.False(t, ok)
+	require.InDelta(t, time.Millisecond, wait, float64(time.Microsecond))
+
+	clock.advance(time.Millisecond) // now exactly one 现在正好一个
+	ok, _ = l.Allow("u1")
+	require.True(t, ok)
+
+	// A long pause refills to Burst, never above it. 停很久也只补到 Burst，不会更多。
+	clock.advance(time.Hour)
+	n := 0
+	for {
+		if ok, _ := l.Allow("u1"); !ok {
+			break
+		}
+		n++
+	}
+	require.Equal(t, 40, n)
+}
+
+func TestLimiterKeysAreIsolated(t *testing.T) {
+	clock := newFakeClock()
+	l := NewLimiter(RateLimit{Rate: 1, Burst: 1}, clock.now)
+	ok, _ := l.Allow("alice")
+	require.True(t, ok)
+	ok, _ = l.Allow("alice")
+	require.False(t, ok, "alice's bucket is empty alice 的桶空了")
+	ok, _ = l.Allow("bob")
+	require.True(t, ok, "bob has his own bucket bob 有自己的桶")
+}
+
+func TestLimiterEvictsIdleBuckets(t *testing.T) {
+	clock := newFakeClock()
+	l := NewLimiter(DefaultOrderLimit, clock.now)
+	l.Allow("old")
+	clock.advance(limiterIdle - time.Second)
+	l.Allow("recent")
+	clock.advance(time.Second) // "old" is now idle exactly limiterIdle "old" 正好闲置了 limiterIdle
+	l.evictIdle()
+	require.Equal(t, 1, l.size(), "only the idle bucket is deleted 只删闲置的桶")
+
+	// A slow bucket is kept until it would be full again, so eviction is never a free refill.
+	// 补得慢的桶要等到它本来就会补满才删，所以清理永远不会白送令牌。
+	slow := NewLimiter(RateLimit{Rate: 1.0 / 60, Burst: 100}, clock.now) // 100 minutes from empty to full 从空到满要 100 分钟
+	require.Equal(t, 100*time.Minute, slow.idle)
+}
+
+func TestLimiterFullFailsClosed(t *testing.T) {
+	logs := captureLog(t)
+	clock := newFakeClock()
+	l := NewLimiter(RateLimit{Rate: 1, Burst: 5}, clock.now)
+	l.maxKeys = 2
+	for _, k := range []string{"a", "b"} {
+		ok, _ := l.Allow(k)
+		require.True(t, ok)
+	}
+	for range 3 {
+		ok, wait := l.Allow("c")
+		require.False(t, ok, "a new key is refused when the map is full 满了以后新键被拒绝")
+		require.Equal(t, janitorInterval, wait)
+	}
+	require.Equal(t, 1, strings.Count(logs(), "rate limiter full"), "logged once, not per request 只记一次日志，不是每个请求都记")
+	ok, _ := l.Allow("a")
+	require.True(t, ok, "known keys keep working 已有的键照常工作")
+
+	clock.advance(limiterIdle) // a and b go idle; the janitor makes room a 和 b 闲置了；清理后腾出空位
+	l.evictIdle()
+	ok, _ = l.Allow("c")
+	require.True(t, ok)
+}
+
+// Many goroutines on one key with a frozen clock: exactly Burst succeed (run with -race).
+// 冻结时钟下很多 goroutine 抢同一个键：正好 Burst 个成功（配合 -race 跑）。
+func TestLimiterConcurrent(t *testing.T) {
+	clock := newFakeClock()
+	l := NewLimiter(DefaultOrderLimit, clock.now)
+	var allowed atomic.Int64
+	var wg sync.WaitGroup
+	for range 200 {
+		wg.Go(func() {
+			if ok, _ := l.Allow("u1"); ok {
+				allowed.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	require.Equal(t, int64(DefaultOrderLimit.Burst), allowed.Load())
+}
+
+func TestLimiterRunStopsOnCancel(t *testing.T) {
+	l := NewLimiter(DefaultOrderLimit, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); l.Run(ctx) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestNewLimiterRejectsBadConfig(t *testing.T) {
+	require.Panics(t, func() { NewLimiter(RateLimit{Rate: 0, Burst: 1}, nil) })
+	require.Panics(t, func() { NewLimiter(RateLimit{Rate: 1, Burst: 0}, nil) })
+}
+
+// ── middleware (no database) 中间件（不需要数据库）──────────────────────────
+
+// Retry-After is whole seconds, rounded up, at least 1. Retry-After 是整秒，向上取整，至少 1。
+func TestRetryAfterSeconds(t *testing.T) {
+	cases := map[time.Duration]string{
+		time.Millisecond: "1", 50 * time.Millisecond: "1", time.Second: "1",
+		1001 * time.Millisecond: "2", 12 * time.Second: "12", time.Minute: "60",
+	}
+	for wait, want := range cases {
+		h := server.New()
+		h.Use(RequestID())
+		h.GET("/x", func(ctx context.Context, c *app.RequestContext) { writeRateLimited(c, wait) })
+		w := ut.PerformRequest(h.Engine, "GET", "/x", nil)
+		require.Equal(t, 429, w.Code)
+		require.Equal(t, want, w.Header().Get("Retry-After"), wait.String())
+		e := decodeError(t, w.Body.Bytes())
+		require.Equal(t, "RATE_LIMITED", e.Code)
+		require.NotEmpty(t, e.RequestID)
+	}
+}
+
+// ut.PerformRequest has no connection, so the peer is 0.0.0.0 (Hertz's zero address).
+// ut.PerformRequest 没有真实连接，所以对端是 0.0.0.0（Hertz 的零地址）。
+func TestRateLimitIPAndTrustedProxy(t *testing.T) {
+	clock := newFakeClock()
+	newServer := func(trusted TrustedProxies) *server.Hertz {
+		h := server.New()
+		h.POST("/r", RateLimitIP(NewLimiter(RateLimit{Rate: 1, Burst: 2}, clock.now), trusted),
+			func(ctx context.Context, c *app.RequestContext) { c.SetStatusCode(201) })
+		return h
+	}
+
+	h := newServer(nil)
+	for _, want := range []int{201, 201, 429, 429} {
+		require.Equal(t, want, ut.PerformRequest(h.Engine, "POST", "/r", nil).Code)
+	}
+	// A forged X-Forwarded-For doesn't give a fresh bucket. 伪造 X-Forwarded-For 拿不到新桶。
+	w := ut.PerformRequest(h.Engine, "POST", "/r", nil, ut.Header{Key: "X-Forwarded-For", Value: "6.6.6.6"})
+	require.Equal(t, 429, w.Code)
+
+	trusted, err := ParseTrustedProxies("0.0.0.0")
+	require.NoError(t, err)
+	h = newServer(trusted)
+	for range 10 {
+		require.Equal(t, 201, ut.PerformRequest(h.Engine, "POST", "/r", nil).Code, "a trusted proxy is exempt 受信任代理豁免")
+	}
+}
+
+// ── through the real API (MySQL) 经过真实接口（需要 MySQL）───────────────────
+
+// withLimiters rebuilds e.h with the given limiters (nil keeps the current one).
+// withLimiters 用给定的限流器重建 e.h（nil 表示保留当前的）。
+func (e *env) withLimiters(order, register *Limiter) {
+	if order != nil {
+		e.deps.OrderLimiter = order
+	}
+	if register != nil {
+		e.deps.RegisterLimiter = register
+	}
+	e.h = NewServer(":0", e.deps)
+}
+
+// The 41st rapid order is 429 with Retry-After, and it left nothing behind: no order row, no journal for its
+// Idempotency-Key, no hold. Cancels share the bucket. Later the SAME key works: the 429 did not consume it.
+// 连续的第 41 张单回 429 并带 Retry-After，而且什么都没留下：没有订单行、它的幂等键没有 journal、没有冻结。撤单共用这个桶。
+// 之后用**同一个**键可以正常下单：429 没有占用这个键。
+func TestOrderRateLimit(t *testing.T) {
+	e := newEnv(t, true)
+	k := e.user()
+	clock := newFakeClock() // frozen unless advanced: no refill while the 40 orders run 不拨就不动：下 40 张单时不补令牌
+	e.withLimiters(NewLimiter(DefaultOrderLimit, clock.now), nil)
+
+	var first orderJSON
+	for i := range DefaultOrderLimit.Burst {
+		code, o := e.place(k, "buy", "1000.00", "0.0100", fmt.Sprintf("rl-%d", i)) // holds 10 USDT each 每张冻结 10 USDT
+		require.Equal(t, 201, code, "order %d", i+1)
+		if i == 0 {
+			first = o
+		}
+	}
+
+	body := `{"side":"buy","price":"1000.00","qty":"0.0100"}`
+	w := ut.PerformRequest(e.h.Engine, "POST", "/v1/orders", &ut.Body{Body: strings.NewReader(body), Len: len(body)},
+		key(k), idem("rl-40"), ut.Header{Key: "Content-Type", Value: "application/json"})
+	require.Equal(t, 429, w.Code, w.Body.String())
+	require.Equal(t, "1", w.Header().Get("Retry-After"))
+	require.Equal(t, "RATE_LIMITED", decodeError(t, w.Body.Bytes()).Code)
+
+	require.Equal(t, 40, e.count("SELECT COUNT(*) FROM orders"))
+	require.Equal(t, 0, e.count("SELECT COUNT(*) FROM journals WHERE idempotency_key LIKE 'order:%:rl-40'"))
+	require.Equal(t, "400.000000", e.balances(k)["USDT"].Held) // 40 × 10 USDT, nothing for the 41st 第 41 张没有冻结
+
+	// Limited before validation too: no key and an empty body still get 429, not 400.
+	// 在校验之前就限流：没有幂等键、没有请求体也是 429，而不是 400。
+	code, _ := e.do("POST", "/v1/orders", "", key(k))
+	require.Equal(t, 429, code)
+	// Cancel shares the bucket, and the order stays open. 撤单共用这个桶，订单仍然挂着。
+	code, _ = e.do("DELETE", "/v1/orders/"+first.ID, "", key(k))
+	require.Equal(t, 429, code)
+	require.Equal(t, 1, e.count("SELECT COUNT(*) FROM orders WHERE id = "+first.ID+" AND status = 'new'"))
+
+	// Another user is not affected. 别的用户不受影响。
+	other := e.user()
+	code, _ = e.place(other, "buy", "1000.00", "0.0100", "other-1")
+	require.Equal(t, 201, code)
+
+	// 50 ms later one token is back, and the key the 429 refused now places the order.
+	// 50 毫秒后补回一个令牌，被 429 拒绝的那个键现在能正常下单。
+	clock.advance(50 * time.Millisecond)
+	code, _ = e.place(k, "buy", "1000.00", "0.0100", "rl-40")
+	require.Equal(t, 201, code)
+	e.requireRecon()
+}
+
+// Register: 5 per client IP, then 429 with Retry-After 12 (5 per minute = one every 12 s), and no user row.
+// 注册：每个客户端 IP 5 次，之后 429 并带 Retry-After 12（每分钟 5 个 = 每 12 秒一个），也不建用户行。
+func TestRegisterRateLimit(t *testing.T) {
+	e := newEnv(t, true)
+	clock := newFakeClock()
+	e.withLimiters(nil, NewLimiter(DefaultRegisterLimit, clock.now))
+	users := e.count("SELECT COUNT(*) FROM users")
+
+	reg := func(i int) (int, string) {
+		body := fmt.Sprintf(`{"email":"rl-%d@test.io"}`, i)
+		w := ut.PerformRequest(e.h.Engine, "POST", "/v1/auth/register", &ut.Body{Body: strings.NewReader(body), Len: len(body)},
+			ut.Header{Key: "Content-Type", Value: "application/json"})
+		return w.Code, w.Header().Get("Retry-After")
+	}
+	for i := range DefaultRegisterLimit.Burst {
+		code, _ := reg(i)
+		require.Equal(t, 201, code)
+	}
+	code, retry := reg(99)
+	require.Equal(t, 429, code)
+	require.Equal(t, "12", retry)
+	require.Equal(t, users+5, e.count("SELECT COUNT(*) FROM users"))
+
+	clock.advance(12 * time.Second)
+	code, _ = reg(99)
+	require.Equal(t, 201, code)
+}
+
+// Behind a trusted proxy (TRUSTED_PROXIES) every user shares the proxy's IP, so the proxy is exempt.
+// 在受信任代理（TRUSTED_PROXIES）后面，所有用户共用代理的 IP，所以代理豁免。
+func TestRegisterTrustedProxyExempt(t *testing.T) {
+	e := newEnv(t, true)
+	trusted, err := ParseTrustedProxies("0.0.0.0") // the in-process peer 进程内请求的对端
+	require.NoError(t, err)
+	e.deps.TrustedProxies = trusted
+	e.withLimiters(nil, NewLimiter(DefaultRegisterLimit, newFakeClock().now))
+	for i := range 3 * DefaultRegisterLimit.Burst {
+		code, body := e.do("POST", "/v1/auth/register", fmt.Sprintf(`{"email":"proxy-%d@test.io"}`, i))
+		require.Equal(t, 201, code, string(body))
+	}
+}

@@ -22,7 +22,15 @@ type Deps struct {
 	// TrustedProxies: proxies exempt from the per-IP stream cap (TRUSTED_PROXIES; empty = nobody), see proxies.go.
 	// TrustedProxies：不受每 IP 推送限制的代理（TRUSTED_PROXIES；为空 = 谁都不豁免），见 proxies.go。
 	TrustedProxies TrustedProxies
-	Now            func() time.Time
+	// Rate limits (TECH-SPEC §7.4). OrderLimiter: one bucket per user, shared by POST and DELETE /v1/orders.
+	// RegisterLimiter: one bucket per TCP peer IP on POST /v1/auth/register (trusted proxies exempt).
+	// nil → a limiter with the default limits (DefaultOrderLimit / DefaultRegisterLimit) and no janitor;
+	// main passes its own and runs their janitors.
+	// 限流（技术方案 §7.4）。OrderLimiter：每个用户一个桶，POST 和 DELETE /v1/orders 共用。RegisterLimiter：注册接口每个 TCP 对端 IP
+	// 一个桶（受信任代理豁免）。为 nil → 用默认限额、没有清理 goroutine 的限流器；main 会传入自己的并运行清理。
+	OrderLimiter    *Limiter
+	RegisterLimiter *Limiter
+	Now             func() time.Time
 }
 
 // NewServer builds the Hertz server with every route of TECH-SPEC §7 / docs/openapi.yaml. It does not
@@ -30,15 +38,22 @@ type Deps struct {
 // to Hertz after the address (tests use server.WithListener to get a free port).
 //
 // Middleware order (TECH-SPEC §7): Hertz's panic recovery (from server.Default) → request ID →
-// access log → auth (per group) → handler. Request ID comes before the log so every log line has it.
+// access log → auth (per group) → rate limit (per route) → handler. Request ID comes before the log so
+// every log line has it; the per-user rate limit comes after auth because it needs the user ID.
 //
 // NewServer 创建 Hertz 服务并注册技术方案 §7 / openapi.yaml 的所有路由。它不开始监听：main 里调用 Spin，测试里把 h.Engine 传给 ut.PerformRequest。
 // 额外的 opts 在地址之后传给 Hertz（测试用 server.WithListener 拿一个空闲端口）。
-// 中间件顺序（技术方案 §7）：Hertz 的 panic 恢复（server.Default 自带）→ request ID → 访问日志 → 鉴权（按分组）→ 处理函数。
-// request ID 在日志之前，所以每行日志都有它。
+// 中间件顺序（技术方案 §7）：Hertz 的 panic 恢复（server.Default 自带）→ request ID → 访问日志 → 鉴权（按分组）→ 限流（按路由）→ 处理函数。
+// request ID 在日志之前，所以每行日志都有它；按用户的限流在鉴权之后，因为它要用户 ID。
 func NewServer(addr string, deps Deps, opts ...config.Option) *server.Hertz {
 	if deps.Now == nil {
 		deps.Now = time.Now
+	}
+	if deps.OrderLimiter == nil {
+		deps.OrderLimiter = NewLimiter(DefaultOrderLimit, nil)
+	}
+	if deps.RegisterLimiter == nil {
+		deps.RegisterLimiter = NewLimiter(DefaultRegisterLimit, nil)
 	}
 	a := &handlers{Deps: deps}
 
@@ -58,7 +73,12 @@ func NewServer(addr string, deps Deps, opts ...config.Option) *server.Hertz {
 
 	// Public routes: register, market data, the raw spec. 公开路由：注册、行情、原始文档。
 	v1 := h.Group("/v1")
-	v1.POST("/auth/register", a.register)
+	// Rate limits sit on the route, before the handler, so a limited request never reaches it: no
+	// idempotency lookup, no hold, no insert (for orders only the auth lookup has run) — TECH-SPEC §7.4.
+	// 限流挂在路由上、处理函数之前，被限流的请求根本到不了处理函数：不查幂等键、不冻结、不插入（下单只跑过鉴权查询），技术方案 §7.4。
+	limitRegister := RateLimitIP(deps.RegisterLimiter, deps.TrustedProxies)
+	limitOrders := RateLimitUser(deps.OrderLimiter) // one bucket per user for place AND cancel 下单和撤单共用每个用户的一个桶
+	v1.POST("/auth/register", limitRegister, a.register)
 	v1.GET("/markets/BTC-USDT/book", a.book) // one pair, so a fixed path instead of :pair 只有一个交易对，用固定路径
 	v1.GET("/markets/BTC-USDT/trades", a.marketTrades)
 	v1.GET("/markets/BTC-USDT/stream", a.stream) // Server-Sent Events, see stream.go 见 stream.go
@@ -70,9 +90,9 @@ func NewServer(addr string, deps Deps, opts ...config.Option) *server.Hertz {
 	authed := v1.Group("", RequireUser(deps.DB))
 	authed.POST("/faucet", a.faucet)
 	authed.GET("/balances", a.balances)
-	authed.POST("/orders", a.placeOrder)
+	authed.POST("/orders", limitOrders, a.placeOrder)
 	authed.GET("/orders", a.listOrders)
-	authed.DELETE("/orders/:id", a.cancelOrder)
+	authed.DELETE("/orders/:id", limitOrders, a.cancelOrder)
 	authed.GET("/trades/mine", a.myTrades)
 	return h
 }

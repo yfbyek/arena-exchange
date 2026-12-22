@@ -10,14 +10,19 @@
 // Env: DB_DSN (default the docker-compose `arena` DB on :3307), HTTP_ADDR (default 127.0.0.1:8080:
 // loopback only, so a dev run is not reachable from the network; set :8080 to listen on every interface,
 // as the API container does), ADMIN_KEY (default "change-me" with a warning — dev only), TRUSTED_PROXIES
-// (default empty: comma-separated IPs/CIDRs of proxies exempt from the per-IP stream cap, TECH-SPEC §7.2).
+// (default empty: comma-separated IPs/CIDRs of proxies exempt from the per-IP stream cap, TECH-SPEC §7.2),
+// ORDER_RATE_PER_SEC / ORDER_BURST (default 20 / 40, per user on POST and DELETE /v1/orders) and
+// REGISTER_RATE_PER_MIN / REGISTER_BURST (default 5 / 5, per client IP on register), TECH-SPEC §7.4;
+// 0 or unset means the default.
 //
 // exchange 命令在一个进程里跑起整个交易所（技术方案 §1）：MySQL 账本、撮合引擎 goroutine、结算 goroutine 和 Hertz 接口。
 // 启动：读环境变量 → 打开并 ping MySQL → 账本 → 引擎 → 把未完成订单装回订单簿（恢复，§5.4）→ 启动引擎 → 启动结算 → 启动行情推送 hub → 开放 HTTP。
 // 收到 SIGINT/SIGTERM 时关闭（§8）：停 HTTP（先停 hub，关掉打开的推送；再等进行中的请求）→ 停引擎 → 让结算把已发出的事件处理完（最多 10 秒）→ 关数据库。
 // 环境变量：DB_DSN（默认 docker-compose 的 arena 库，端口 3307）、HTTP_ADDR（默认 127.0.0.1:8080：只听本机回环地址，
 // 开发时局域网连不上；要听所有网卡就设成 :8080，API 容器就是这么设的）、ADMIN_KEY（默认 change-me 并警告，仅限开发）、
-// TRUSTED_PROXIES（默认为空：逗号分隔的代理 IP/CIDR，这些代理不受每 IP 推送限制，技术方案 §7.2）。
+// TRUSTED_PROXIES（默认为空：逗号分隔的代理 IP/CIDR，这些代理不受每 IP 推送限制，技术方案 §7.2）、
+// ORDER_RATE_PER_SEC / ORDER_BURST（默认 20 / 40，按用户限制 POST 和 DELETE /v1/orders）和
+// REGISTER_RATE_PER_MIN / REGISTER_BURST（默认 5 / 5，按客户端 IP 限制注册），技术方案 §7.4；0 或不设表示用默认值。
 package main
 
 import (
@@ -27,6 +32,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -73,6 +80,21 @@ func run() int {
 		slog.Error("bad TRUSTED_PROXIES", "err", err)
 		return 1
 	}
+
+	// Rate limits (TECH-SPEC §7.4). A bad value stops startup, like TRUSTED_PROXIES.
+	// 限流（技术方案 §7.4）。值写错就启动失败，和 TRUSTED_PROXIES 一样。
+	orderLimit, err := rateFromEnv("ORDER_RATE_PER_SEC", "ORDER_BURST", api.DefaultOrderLimit, time.Second)
+	if err != nil {
+		slog.Error("bad order rate limit", "err", err)
+		return 1
+	}
+	registerLimit, err := rateFromEnv("REGISTER_RATE_PER_MIN", "REGISTER_BURST", api.DefaultRegisterLimit, time.Minute)
+	if err != nil {
+		slog.Error("bad register rate limit", "err", err)
+		return 1
+	}
+	slog.Info("rate limits", "orders_per_sec", orderLimit.Rate, "orders_burst", orderLimit.Burst,
+		"registers_per_min", registerLimit.Rate*60, "registers_burst", registerLimit.Burst)
 
 	db, err := openDB(envOr("DB_DSN", defaultDSN))
 	if err != nil {
@@ -132,8 +154,18 @@ func run() int {
 	hubDone := make(chan struct{})
 	go func() { defer close(hubDone); hub.Run(hubCtx) }()
 
+	// The limiters' janitors delete idle buckets once a minute, so memory stays bounded; stopped after HTTP.
+	// 限流器的清理 goroutine 每分钟删一次闲置的桶，内存不会一直涨；HTTP 停了之后再停它们。
+	orderLimiter := api.NewLimiter(orderLimit, nil)
+	registerLimiter := api.NewLimiter(registerLimit, nil)
+	limitCtx, stopLimiters := context.WithCancel(context.Background())
+	defer stopLimiters()
+	var limitersDone sync.WaitGroup
+	limitersDone.Go(func() { orderLimiter.Run(limitCtx) })
+	limitersDone.Go(func() { registerLimiter.Run(limitCtx) })
+
 	h := api.NewServer(addr, api.Deps{DB: db, Ledger: l, Engine: eng, AdminKey: adminKey, Hub: hub,
-		TrustedProxies: trusted, Now: time.Now})
+		TrustedProxies: trusted, OrderLimiter: orderLimiter, RegisterLimiter: registerLimiter, Now: time.Now})
 	// A stream never ends by itself, and Hertz's graceful shutdown waits (up to 5 s) for running
 	// handlers. So shutdown stops the hub at once; the hub closes every stream and their handlers return.
 	// 推送自己永远不会结束，而 Hertz 优雅关闭会等进行中的处理函数（最多 5 秒）。所以关闭时立刻停 hub；hub 关掉所有推送，它们的处理函数随之返回。
@@ -155,6 +187,8 @@ func run() int {
 		}
 	})
 	h.Spin() // blocks until a signal (or a listen error); HTTP is stopped when it returns 阻塞到收到信号；返回时 HTTP 已停
+	stopLimiters()
+	limitersDone.Wait()
 
 	// Stop the engine. Commands still queued are dropped; that's safe because each accepted order is in
 	// MySQL and recovery puts it back next start (TECH-SPEC §9). Run then closes Events.
@@ -185,6 +219,42 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// rateFromEnv reads one limit: rateKey is requests per `per` (a second or a minute), burstKey the bucket
+// size. Unset or "0" keeps that field's default; anything else must be a positive whole number.
+// rateFromEnv 读取一组限额：rateKey 是每 `per`（一秒或一分钟）多少个请求，burstKey 是桶的大小。
+// 不设或 "0" 保留该项的默认值；其他值必须是正整数。
+func rateFromEnv(rateKey, burstKey string, def api.RateLimit, per time.Duration) (api.RateLimit, error) {
+	out := def
+	rate, err := envCount(rateKey)
+	if err != nil {
+		return out, err
+	}
+	if rate > 0 {
+		out.Rate = float64(rate) / per.Seconds() // tokens per second 每秒的令牌数
+	}
+	burst, err := envCount(burstKey)
+	if err != nil {
+		return out, err
+	}
+	if burst > 0 {
+		out.Burst = burst
+	}
+	return out, nil
+}
+
+// envCount reads a non-negative whole number; unset or empty is 0. envCount 读一个非负整数；不设或为空就是 0。
+func envCount(key string) (int, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s=%q: want a whole number ≥ 0", key, v)
+	}
+	return n, nil
 }
 
 // openDB opens the pool and pings it so a wrong DSN or a stopped MySQL fails at startup, not on the

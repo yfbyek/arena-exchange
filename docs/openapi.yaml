@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Arena Exchange API
-  version: 1.1.0
+  version: 1.2.0
   description: |
     Demo exchange for one pair, BTC-USDT — **no real funds** (play money from the faucet).
     Interactive docs: `GET /docs`. Raw spec: `GET /openapi.yaml` (also `GET /v1/docs`).
@@ -19,6 +19,12 @@ info:
     **Errors** always look like `{"error":{"code","message","request_id"}}`. `code` is one of the
     `ErrorCode` values; each response below lists the codes it can carry. `request_id` is also in the
     `X-Request-Id` header of every response: quote it when reporting a problem.
+
+    **Rate limits.** Token buckets: placing and cancelling orders share one bucket per user (default 20
+    requests/s, bursts of 40); registering is limited per client IP (default 5 per minute, bursts of 5;
+    counted by the TCP peer address, X-Forwarded-For is ignored, a configured trusted proxy is exempt).
+    Over the limit: 429 `RATE_LIMITED` with a `Retry-After` header (whole seconds). A limited request is
+    refused before anything else happens, so it does not use up its Idempotency-Key: retry with the same key.
 
     **Updates.** Matching is asynchronous: `POST /v1/orders` returns as soon as funds are held; trades
     appear after settlement (usually within milliseconds). For live data use
@@ -60,6 +66,7 @@ paths:
               example: { user_id: "10485760123", api_key: "ak_7K3Q9ZP2XW8M4N6B5V1C0LDHJT" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "409": { $ref: "#/components/responses/EmailTaken" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
 
   /v1/faucet:
@@ -111,6 +118,8 @@ paths:
         the body differs — and never holds funds twice.
         503 BUSY: the engine queue was full; the hold was released and the order stored as `rejected`
         under this key, so retry with a NEW key.
+        429 RATE_LIMITED: refused before the key was looked at; nothing was stored, so after `Retry-After`
+        seconds retry with the SAME key.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -143,6 +152,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409": { $ref: "#/components/responses/ClientOrderIdTaken" }
         "422": { $ref: "#/components/responses/InsufficientFunds" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Busy" }
     get:
@@ -175,7 +185,7 @@ paths:
       description: |
         200 means the money is already back: the server answers only after the hold was released.
         Someone else's order gives 404, exactly like a missing one. 504 TIMEOUT: the cancel may still
-        complete; check GET /v1/orders.
+        complete; check GET /v1/orders. 429 RATE_LIMITED: shares the per-user bucket with placing orders.
       parameters:
         - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
       responses:
@@ -190,6 +200,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/OrderNotFound" }
         "409": { $ref: "#/components/responses/OrderNotOpen" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Busy" }
         "504": { $ref: "#/components/responses/Timeout" }
@@ -474,7 +485,7 @@ components:
       type: string
       enum: [INVALID_REQUEST, MISSING_IDEMPOTENCY_KEY, INVALID_TICK, INVALID_LOT, OUT_OF_BOUNDS, UNAUTHORIZED,
              ORDER_NOT_FOUND, EMAIL_TAKEN, FAUCET_ALREADY_CLAIMED, ORDER_NOT_OPEN, CLIENT_ORDER_ID_TAKEN,
-             INSUFFICIENT_FUNDS, BUSY, TIMEOUT, INTERNAL]
+             INSUFFICIENT_FUNDS, RATE_LIMITED, BUSY, TIMEOUT, INTERNAL]
     Error:
       type: object
       description: The one error shape of every endpoint
@@ -578,6 +589,23 @@ components:
               - $ref: "#/components/schemas/Error"
               - properties: { error: { properties: { code: { enum: [INSUFFICIENT_FUNDS] } } } }
           example: { error: { code: INSUFFICIENT_FUNDS, message: "not enough available balance", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    RateLimited:
+      description: |
+        RATE_LIMITED — too many requests: orders (place + cancel) per user, or registrations per client IP.
+        Wait `Retry-After` seconds; the request had no effect.
+      headers:
+        Retry-After:
+          description: Whole seconds until a request is allowed again (at least 1)
+          required: true
+          schema: { type: integer, minimum: 1 }
+          example: 1
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [RATE_LIMITED] } } } }
+          example: { error: { code: RATE_LIMITED, message: "too many requests, retry after 1 s", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
     Busy:
       description: BUSY — the engine queue is full (for the stream, the total or per-IP stream limit); retry later
       content:
