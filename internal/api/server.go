@@ -19,7 +19,10 @@ type Deps struct {
 	Engine   *engine.Engine // matching; reached only through TrySubmit + reply channels 撮合；只通过 TrySubmit 和回复通道访问
 	AdminKey string         // X-Admin-Key for /admin/*; "" disables admin routes 为空则关闭管理接口
 	Hub      *Hub           // market stream fan-out; nil → /stream answers 503 行情推送；为 nil 时 /stream 回 503
-	Now      func() time.Time
+	// TrustedProxies: peers whose X-Forwarded-For we believe (TRUSTED_PROXIES; empty = nobody), see proxies.go.
+	// TrustedProxies：相信其 X-Forwarded-For 的对端（TRUSTED_PROXIES；为空 = 谁都不信），见 proxies.go。
+	TrustedProxies TrustedProxies
+	Now            func() time.Time
 }
 
 // NewServer builds the Hertz server with every route of TECH-SPEC §7 / docs/openapi.yaml. It does not

@@ -38,7 +38,7 @@ func (a *handlers) stream(ctx context.Context, c *app.RequestContext) {
 		writeError(c, http.StatusServiceUnavailable, "BUSY", "market stream is not running")
 		return
 	}
-	initial, sub, err := a.Hub.Subscribe(remoteIP(c))
+	initial, sub, err := a.Hub.Subscribe(a.TrustedProxies.streamClient(c))
 	if err != nil {
 		writeError(c, http.StatusServiceUnavailable, "BUSY", err.Error())
 		return
@@ -116,11 +116,11 @@ func (a *handlers) stream(ctx context.Context, c *app.RequestContext) {
 	}
 }
 
-// remoteIP is the IP of the TCP peer. We deliberately ignore X-Forwarded-For / X-Real-IP (which Hertz's
-// c.ClientIP() would read): any client can set those headers to dodge the per-IP limit. Behind a proxy
-// (the Next.js rewrite) every viewer therefore shares the proxy's IP — see TECH-SPEC §7.2.
-// remoteIP 是 TCP 对端的 IP。故意不看 X-Forwarded-For / X-Real-IP（Hertz 的 c.ClientIP() 会读它们）：任何客户端都能伪造这些头来绕过每 IP 限制。
-// 所以在代理后面（Next.js 的 rewrite）所有观看者共用代理的 IP —— 见技术方案 §7.2。
+// remoteIP is the IP of the TCP peer, the one address a client cannot fake. We don't use Hertz's
+// c.ClientIP(): it reads X-Forwarded-For / X-Real-IP from ANY peer. Forwarded headers are considered only
+// for trusted proxies, in proxies.go.
+// remoteIP 是 TCP 对端的 IP，客户端唯一伪造不了的地址。不用 Hertz 的 c.ClientIP()：它对**任何**对端都读 X-Forwarded-For / X-Real-IP。
+// 转发头只对受信任的代理才考虑，见 proxies.go。
 func remoteIP(c *app.RequestContext) string {
 	addr := c.RemoteAddr().String()
 	host, _, err := net.SplitHostPort(addr)

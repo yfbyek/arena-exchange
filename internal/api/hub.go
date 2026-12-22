@@ -116,7 +116,7 @@ func sseFrame(event string, v any) ([]byte, error) {
 	return fmt.Appendf(nil, "event: %s\ndata: %s\n\n", event, data), nil
 }
 
-// Subscribe registers a client from ip and takes one slot, which the caller MUST give back with
+// Subscribe registers a client from ip ("" = unknown client behind a trusted proxy) and takes one slot, which the caller MUST give back with
 // Unsubscribe (defer it). It returns the frames that describe the current state (send them first) and the
 // subscriber whose channel carries every later change. Both happen under one lock, so a change is either
 // already in the initial frames or arrives on the channel: never lost, never doubled.
@@ -131,7 +131,9 @@ func (h *Hub) Subscribe(ip string) ([][]byte, *subscriber, error) {
 	if h.slots >= h.cfg.MaxClients {
 		return nil, nil, errTooManyStreams
 	}
-	if h.slotsByIP[ip] >= h.cfg.PerIP {
+	// ip "" = a client behind a trusted proxy that didn't say who it is (proxies.go): no per-IP cap for
+	// it, only the global one. ip 为 "" = 受信任代理后面、没说明身份的客户端（见 proxies.go）：不做每 IP 限制，只受总数限制。
+	if ip != "" && h.slotsByIP[ip] >= h.cfg.PerIP {
 		return nil, nil, errTooManyFromIP
 	}
 	h.slots++
