@@ -1,5 +1,7 @@
 # Arena Exchange
 
+[![CI](https://github.com/yfbyek/arena-exchange/actions/workflows/ci.yml/badge.svg)](https://github.com/yfbyek/arena-exchange/actions/workflows/ci.yml)
+
 > ⚠️ **Demo — no real funds.** Play money only: no real deposits, withdrawals, trading or gambling.
 
 A small crypto exchange (one market, BTC-USDT, limit orders only) built to show a **correct, concurrent money
