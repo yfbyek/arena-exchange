@@ -136,13 +136,6 @@ func TestLimiterFullUsesOverflowNotEviction(t *testing.T) {
 	require.True(t, ok, "an existing key still has its own bucket 已有的键还用自己的桶")
 	require.Equal(t, 1, strings.Count(logs(), "share overflow buckets"), "logged once a minute, not per request 每分钟最多一次")
 
-	// One key repeated stays in ONE lane with one client's limit (burst 2). 同一个键反复请求只用一条通道，一个客户端的限额。
-	results := map[bool]int{}
-	for range 5 {
-		ok, _ := l.Allow("newcomer")
-		results[ok]++
-	}
-	require.Equal(t, map[bool]int{true: 2, false: 3}, results)
 }
 
 // Overflow lanes: a key that drains its lane doesn't starve a key hashed to another lane.
@@ -151,10 +144,13 @@ func TestLimiterOverflowLanes(t *testing.T) {
 	l := NewLimiter(RateLimit{Rate: 1, Burst: 1}, newFakeClock().now)
 	l.maxKeys = 1
 	l.Allow("resident") // fills the map; not refilled (frozen clock) 占满 map；时钟冻结不会补满
+	// A key without a slot stays in ONE lane with one client's limit (burst 1 here).
+	// 没有自己桶的键只用一条通道，一个客户端的限额（这里突发是 1）。
 	ok, _ := l.Allow("attacker")
 	require.True(t, ok)
 	ok, _ = l.Allow("attacker")
 	require.False(t, ok, "the attacker's lane is empty 攻击者那条通道空了")
+	require.False(t, l.has("attacker"))
 
 	other := ""
 	for i := 0; other == ""; i++ { // find a key in a different lane 找一个落在别的通道的键
