@@ -8,3 +8,36 @@ tr.spread td:first-child {
   border-top: 1px dashed var(--border);
   border-bottom: 1px dashed var(--border);
 }
+
+/* Depth bar: a hard-edged gradient that is coloured for the right-most --depth % of the row, i.e. it
+   grows from the qty side. --depth is set per row in OrderBook.tsx.
+   深度条：一个硬边渐变，行的最右边 --depth% 有颜色，也就是从数量那一侧往左长。--depth 在 OrderBook.tsx 里按行设置。 */
+.level {
+  background: linear-gradient(to left, var(--bar) var(--depth), transparent var(--depth));
+}
+.askLevel {
+  --bar: rgb(234 57 67 / 16%);
+}
+.bidLevel {
+  --bar: rgb(22 199 132 / 16%);
+}
+
+/* The price looks like text but is a button. 价格看起来是文字，其实是按钮。 */
+.price {
+  background: none;
+  border: none;
+  padding: 0 4px;
+  margin-left: -4px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.price:hover {
+  text-decoration: underline;
+}
+
+.hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}

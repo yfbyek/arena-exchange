@@ -58,3 +58,24 @@
 .submitSell {
   background: var(--red);
 }
+/* Keyboard focus on a radio shows on its whole pill. 键盘聚焦单选框时，整个选项框显示焦点环。 */
+.side:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.input[aria-invalid="true"] {
+  border-color: var(--red);
+}
+/* Inline messages line up under the input (past the 52px label column). 提示文字和输入框对齐（跳过 52px 的标签列）。 */
+.fieldError,
+.warn {
+  margin: -4px 0 0 60px;
+  font-size: 12px;
+}
+.fieldError {
+  color: var(--red);
+}
+.warn {
+  margin-left: 0;
+  color: var(--warn);
+}
