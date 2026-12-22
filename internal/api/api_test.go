@@ -70,7 +70,7 @@ func newEnv(t *testing.T, run bool) *env {
 	// Orders keep the default limits. 进程内的请求都来自同一个对端（0.0.0.0），有的测试注册的用户超过默认每分钟 5 个，
 	// 所以这里给注册一个宽松的限流器；真实限额在 ratelimit_test.go 里测。下单用默认限额。
 	deps := Deps{DB: db, Ledger: l, Engine: eng, AdminKey: adminKey, Hub: hub,
-		RegisterLimiter: NewLimiter(RateLimit{Rate: 1000, Burst: 1000}, nil),
+		RegisterLimiter: NewIPLimiter(RateLimit{Rate: 1000, Burst: 1000}, nil),
 		Now:             func() time.Time { return time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC) }}
 	return &env{t: t, h: NewServer(":0", deps), db: db, l: l, eng: eng, hub: hub, deps: deps}
 }

@@ -258,7 +258,7 @@ func (k *contract) checkRateLimited(t *testing.T) {
 	kb := key(e.user()) // registered through newEnv's roomy limiter 经 newEnv 的宽松限流器注册
 	frozen := func() time.Time { return time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC) }
 	one := RateLimit{Rate: 1, Burst: 1}
-	e.deps.OrderLimiter, e.deps.RegisterLimiter = NewLimiter(one, frozen), NewLimiter(one, frozen)
+	e.deps.OrderLimiter, e.deps.RegisterLimiter = NewLimiter(one, frozen), NewIPLimiter(one, frozen)
 	e.h = NewServer(":0", e.deps)
 
 	order := `{"side":"buy","price":"1000.00","qty":"0.0100"}`

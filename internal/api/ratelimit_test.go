@@ -111,9 +111,9 @@ func TestLimiterEvictsIdleBuckets(t *testing.T) {
 	require.Equal(t, 100*time.Minute, slow.idle)
 }
 
-// A full map never refills an exhausted bucket under key churn: its owner keeps the empty bucket, and the
-// new keys share the overflow bucket (one client's limit). Existing keys keep their own buckets.
-// map 满了以后，不停换键也不会让一个耗尽的桶被挪走重置：它的主人还是那个空桶，新键共用溢出桶（一个客户端的限额）。已有的键保留自己的桶。
+// A full map never refills an exhausted bucket under key churn: its owner keeps the empty bucket, and new
+// keys get no slot (they use an overflow lane). Existing keys keep their own buckets.
+// map 满了以后，不停换键也不会让一个耗尽的桶被挪走重置：它的主人还是那个空桶，新键拿不到位置（用溢出通道）。已有的键保留自己的桶。
 func TestLimiterFullUsesOverflowNotEviction(t *testing.T) {
 	logs := captureLog(t)
 	clock := newFakeClock()
@@ -125,19 +125,84 @@ func TestLimiterFullUsesOverflowNotEviction(t *testing.T) {
 	ok, _ := l.Allow("honest")
 	require.True(t, ok)
 
-	// Churn: many new keys while the map is full and nothing is full yet. 换键：map 满了，而且还没有桶补满。
-	results := map[bool]int{}
-	for i := range 10 {
-		ok, _ := l.Allow(fmt.Sprintf("churn-%d", i))
-		results[ok]++
+	for i := range 100 { // churn 换键
+		l.Allow(fmt.Sprintf("churn-%d", i))
+		require.False(t, l.has(fmt.Sprintf("churn-%d", i)), "no slot for a new key 新键拿不到位置")
 	}
-	require.Equal(t, map[bool]int{true: 2, false: 8}, results, "new keys share ONE bucket of burst 2 新键共用一个突发为 2 的桶")
 	require.True(t, l.has("attacker") && l.has("honest"), "nobody was evicted 没有桶被挪走")
 	ok, _ = l.Allow("attacker")
 	require.False(t, ok, "the exhausted bucket was not refilled 耗尽的桶没有被重置")
 	ok, _ = l.Allow("honest")
 	require.True(t, ok, "an existing key still has its own bucket 已有的键还用自己的桶")
-	require.Equal(t, 1, strings.Count(logs(), "rate limiter full"), "logged once a minute, not per request 每分钟最多一次")
+	require.Equal(t, 1, strings.Count(logs(), "share overflow buckets"), "logged once a minute, not per request 每分钟最多一次")
+
+	// One key repeated stays in ONE lane with one client's limit (burst 2). 同一个键反复请求只用一条通道，一个客户端的限额。
+	results := map[bool]int{}
+	for range 5 {
+		ok, _ := l.Allow("newcomer")
+		results[ok]++
+	}
+	require.Equal(t, map[bool]int{true: 2, false: 3}, results)
+}
+
+// Overflow lanes: a key that drains its lane doesn't starve a key hashed to another lane.
+// 溢出通道：一个键耗尽了自己那条通道，不会饿死哈希到别的通道的键。
+func TestLimiterOverflowLanes(t *testing.T) {
+	l := NewLimiter(RateLimit{Rate: 1, Burst: 1}, newFakeClock().now)
+	l.maxKeys = 1
+	l.Allow("resident") // fills the map; not refilled (frozen clock) 占满 map；时钟冻结不会补满
+	ok, _ := l.Allow("attacker")
+	require.True(t, ok)
+	ok, _ = l.Allow("attacker")
+	require.False(t, ok, "the attacker's lane is empty 攻击者那条通道空了")
+
+	other := ""
+	for i := 0; other == ""; i++ { // find a key in a different lane 找一个落在别的通道的键
+		if k := fmt.Sprintf("honest-%d", i); l.overflowFor(k) != l.overflowFor("attacker") {
+			other = k
+		}
+	}
+	ok, _ = l.Allow(other)
+	require.True(t, ok, "another lane still has its token 别的通道还有令牌")
+
+	// The seed is random per limiter, so lanes can't be predicted across processes. seed 每个限流器随机，通道没法预测。
+	require.NotEqual(t, l.seed, NewLimiter(DefaultOrderLimit, nil).seed)
+}
+
+// One network (IPv4 /24, IPv6 /48) holds at most maxPerNetwork buckets; the rest of it shares a lane, and
+// other networks still get their own buckets. A freed slot can be used again.
+// 一个网段（IPv4 /24、IPv6 /48）最多占 maxPerNetwork 个桶；这个网段多出来的共用一条通道，别的网段照样有自己的桶。空出来的位置可以再用。
+func TestLimiterPerNetworkCap(t *testing.T) {
+	clock := newFakeClock()
+	l := NewIPLimiter(DefaultRegisterLimit, clock.now)
+	l.maxPerNw = 2
+	for _, ip := range []string{"198.51.100.1", "198.51.100.2", "198.51.100.3"} {
+		l.Allow(ipKey(ip))
+	}
+	require.True(t, l.has("198.51.100.1") && l.has("198.51.100.2"))
+	require.False(t, l.has("198.51.100.3"), "the /24 is at its cap 这个 /24 到上限了")
+	l.Allow("203.0.113.9")
+	require.True(t, l.has("203.0.113.9"), "another network is not affected 别的网段不受影响")
+
+	// IPv6: different /64s of one /48 count against the same network. IPv6：同一 /48 里的不同 /64 算同一个网段。
+	for _, ip := range []string{"2001:db8:1:1::1", "2001:db8:1:2::1", "2001:db8:1:3::1"} {
+		l.Allow(ipKey(ip))
+	}
+	require.True(t, l.has("2001:db8:1:1::/64") && l.has("2001:db8:1:2::/64"))
+	require.False(t, l.has("2001:db8:1:3::/64"))
+
+	clock.advance(l.idle) // everything idle → janitor frees the slots 全部闲置 → 清理腾出位置
+	l.evictIdle()
+	require.Equal(t, 0, l.size())
+	require.Empty(t, l.perNet, "network counts go back to zero and are deleted 网段计数归零并删除")
+	l.Allow(ipKey("198.51.100.3"))
+	require.True(t, l.has("198.51.100.3"))
+}
+
+func TestIPNetwork(t *testing.T) {
+	require.Equal(t, "198.51.100.0/24", ipNetwork("198.51.100.77"))
+	require.Equal(t, "2001:db8:1::/48", ipNetwork("2001:db8:1:2::/64"))
+	require.Equal(t, unknownClient, ipNetwork(unknownClient))
 }
 
 // Once the least recently used bucket would be full anyway, it may make room: that grants nothing.
@@ -356,7 +421,7 @@ func TestOrderRateLimit(t *testing.T) {
 func TestRegisterRateLimit(t *testing.T) {
 	e := newEnv(t, true)
 	clock := newFakeClock()
-	e.withLimiters(nil, NewLimiter(DefaultRegisterLimit, clock.now))
+	e.withLimiters(nil, NewIPLimiter(DefaultRegisterLimit, clock.now))
 	users := e.count("SELECT COUNT(*) FROM users")
 
 	reg := func(i int) (int, string) {
@@ -386,7 +451,7 @@ func TestRegisterTrustedProxyExempt(t *testing.T) {
 	trusted, err := ParseTrustedProxies("0.0.0.0") // the in-process peer 进程内请求的对端
 	require.NoError(t, err)
 	e.deps.TrustedProxies = trusted
-	e.withLimiters(nil, NewLimiter(DefaultRegisterLimit, newFakeClock().now))
+	e.withLimiters(nil, NewIPLimiter(DefaultRegisterLimit, newFakeClock().now))
 	for i := range 3 * DefaultRegisterLimit.Burst {
 		code, body := e.do("POST", "/v1/auth/register", fmt.Sprintf(`{"email":"proxy-%d@test.io"}`, i))
 		require.Equal(t, 201, code, string(body))

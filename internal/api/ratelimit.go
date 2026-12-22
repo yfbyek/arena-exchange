@@ -1,8 +1,10 @@
 package api
 
 import (
+	"cmp"
 	"container/list"
 	"context"
+	"hash/maphash"
 	"log/slog"
 	"math"
 	"net/http"
@@ -43,14 +45,20 @@ var (
 )
 
 // Memory bounds of one Limiter. A bucket unused for limiterIdle is deleted by the janitor, and at most
-// limiterMaxKeys buckets exist at once (what happens when the map is full: see bucketFor).
-// 一个 Limiter 的内存上限。闲置 limiterIdle 的桶由清理 goroutine 删除；同时最多 limiterMaxKeys 个桶（满了怎么办见 bucketFor）。
+// limiterMaxKeys buckets exist at once (what happens when there is no room: see bucketFor).
+// 一个 Limiter 的内存上限。闲置 limiterIdle 的桶由清理 goroutine 删除；同时最多 limiterMaxKeys 个桶（没有空位时怎么办见 bucketFor）。
 const (
 	limiterIdle     = 10 * time.Minute
 	limiterMaxKeys  = 100_000 // ~150 bytes each → ~15 MB at most 每个约 150 字节 → 最多约 15 MB
 	janitorInterval = time.Minute
-	fullLogEvery    = time.Minute  // "map full" is logged at most this often 「已满」最多这么久记一次日志
-	overflowKey     = "(overflow)" // the shared bucket's name, for tests and logs 共享桶的名字，测试和日志用
+	fullLogEvery    = time.Minute // "no room" is logged at most this often 「没有空位」最多这么久记一次日志
+	// maxPerNetwork: one IPv4 /24 or IPv6 /48 may hold at most this many buckets, so one source can't fill the
+	// map alone. 256 = a whole /24 one address each. 一个 IPv4 /24 或 IPv6 /48 最多占这么多个桶，单个来源填不满 map。256 = 整个 /24 每个地址一个。
+	maxPerNetwork = 256
+	// overflowLanes: buckets shared by keys that get no slot of their own. A keyed hash picks the lane, so a
+	// flood spreads over all lanes and an honest newcomer rarely shares one with the attacker.
+	// 没拿到自己桶的键共用的桶数。用带密钥的哈希选桶，洪水被摊到所有桶上，正常的新客户端很少和攻击者共用一个。
+	overflowLanes = 64
 )
 
 // bucket is one key's state. tokens is a float because refill adds fractions (20/s → 0.02 per ms).
@@ -58,6 +66,7 @@ const (
 // bucket 是一个键的状态。tokens 是浮点数，因为补充的是零点几个（每秒 20 个 → 每毫秒 0.02 个）。这里不加锁：Limiter 的锁保护所有桶。
 type bucket struct {
 	key    string    // so the LRU list can find the map entry to delete 让 LRU 链表能找到要删的 map 项
+	net    string    // its network for the per-network cap ("" = not counted) 每网段上限用的网段（"" = 不计数）
 	tokens float64   // tokens left after the last refill 上次补充后剩下的令牌
 	last   time.Time // when tokens was last brought up to date (= last use) 上次更新 tokens 的时间（= 上次使用）
 }
@@ -66,10 +75,10 @@ type bucket struct {
 // lookup, a list move and a few float operations (well under a microsecond), far less than the DB
 // transaction behind it. Besides the map, the buckets sit in a doubly linked list ordered by last use (front =
 // newest): moving one to the front, or dropping the back one, is O(1). That is the classic LRU cache layout.
-// Build it with NewLimiter; run Run in its own goroutine to evict idle buckets.
+// Build it with NewLimiter (keys = user IDs) or NewIPLimiter (keys = ipKey); run Run to evict idle buckets.
 // Limiter 是一组令牌桶（每个键一个），由一把锁保护。一把锁就够：Allow 只做一次 map 查找、一次链表移动和几次浮点运算（远不到一微秒），
 // 比后面的数据库事务轻得多。除了 map，桶还按最近使用顺序挂在一个双向链表上（前面 = 最新）：移到最前、删掉最后一个都是 O(1)。
-// 这就是经典的 LRU 缓存结构。用 NewLimiter 创建；在单独的 goroutine 里跑 Run 来清理闲置的桶。
+// 这就是经典的 LRU 缓存结构。用 NewLimiter（键 = 用户 ID）或 NewIPLimiter（键 = ipKey）创建；跑 Run 清理闲置的桶。
 type Limiter struct {
 	mu      sync.Mutex
 	cfg     RateLimit
@@ -78,13 +87,21 @@ type Limiter struct {
 	maxKeys int              // at most this many buckets 最多这么多个桶
 	buckets map[string]*list.Element
 	lru     *list.List // of *bucket, most recently used at the front 元素是 *bucket，最近用过的在前
-	// overflow is ONE bucket shared by every new key while the map is full and nothing can be evicted. It has
-	// the same limit as one client: a flood of new keys gets no more than one client's share, and clients
-	// that already have a bucket are not affected.
-	// overflow 是 map 满了又没有可挪走的桶时，所有新键共用的**一个**桶。限额和一个客户端一样：大量新键加起来也只拿一个客户端的份额，
-	// 已经有桶的客户端不受影响。
-	overflow *bucket
-	logged   time.Time // when "map full" was last logged 上次记「已满」日志的时间
+
+	// network maps a key to its network for the per-network cap; nil = no cap (user IDs have no network).
+	// network 把键映射到它的网段，用于每网段上限；nil = 不设上限（用户 ID 没有网段）。
+	network  func(key string) string
+	perNet   map[string]int // buckets held per network 每个网段占了几个桶
+	maxPerNw int            // = maxPerNetwork; a field so tests can shrink it 是字段，测试可以调小
+
+	// overflow: the lanes for keys without a slot of their own, each with ONE client's limit, so all of them
+	// together never get more than overflowLanes clients' worth. seed is random per process, so nobody can
+	// predict which lane a key lands in.
+	// overflow：没拿到自己桶的键用的通道，每条是**一个**客户端的限额，加起来最多 overflowLanes 个客户端的量。seed 每个进程随机，
+	// 没人能预测一个键会落进哪条通道。
+	overflow [overflowLanes]*bucket
+	seed     maphash.Seed
+	logged   time.Time // when "no room" was last logged 上次记「没有空位」日志的时间
 }
 
 // NewLimiter builds a Limiter. now == nil means time.Now. The idle time is limiterIdle, or longer if the
@@ -100,11 +117,23 @@ func NewLimiter(cfg RateLimit, now func() time.Time) *Limiter {
 		now = time.Now
 	}
 	refill := time.Duration(float64(cfg.Burst) / cfg.Rate * float64(time.Second)) // empty → full 从空到满
-	return &Limiter{
+	l := &Limiter{
 		cfg: cfg, now: now, idle: max(limiterIdle, refill), maxKeys: limiterMaxKeys,
 		buckets: map[string]*list.Element{}, lru: list.New(),
-		overflow: &bucket{key: overflowKey, tokens: float64(cfg.Burst), last: now()},
+		perNet: map[string]int{}, maxPerNw: maxPerNetwork, seed: maphash.MakeSeed(),
 	}
+	for i := range l.overflow {
+		l.overflow[i] = &bucket{key: "overflow", tokens: float64(cfg.Burst), last: now()}
+	}
+	return l
+}
+
+// NewIPLimiter is NewLimiter for keys made by ipKey, with the per-network cap turned on.
+// NewIPLimiter 是给 ipKey 生成的键用的 NewLimiter，打开了每网段上限。
+func NewIPLimiter(cfg RateLimit, now func() time.Time) *Limiter {
+	l := NewLimiter(cfg, now)
+	l.network = ipNetwork
+	return l
 }
 
 // Allow takes one token from key's bucket. It never blocks: when the bucket is empty it returns false and
@@ -133,40 +162,67 @@ func (l *Limiter) Allow(key string) (ok bool, retryAfter time.Duration) {
 	return false, time.Duration((1 - b.tokens) / l.cfg.Rate * float64(time.Second))
 }
 
-// bucketFor returns key's bucket, creating it if needed. When the map is full we must not grow it, and
-// both easy answers are wrong:
+// bucketFor returns key's bucket, creating it if there is room. Memory must stay bounded, and the easy
+// answers to "no room" are wrong:
 //   - refuse every new key (fail closed): one source that can mint keys fills the map and locks out every
 //     new honest client — a global denial of service;
 //   - evict any old bucket: a client could churn keys until its own EMPTY bucket is evicted, then come back
 //     with a full one — a bypass.
 //
-// So we evict only the least recently used bucket, and only if it would be full by now anyway (a new bucket
-// starts full, so deleting it grants nothing). We look at that one bucket only (O(1)); scanning 100,000
-// buckets on every request would be a denial of service of its own. If it isn't full yet, the new key goes
-// to the shared overflow bucket until the janitor or time frees room.
-// bucketFor 返回 key 的桶，没有就新建。map 满了就不能再加，两个简单做法都不对：
+// So: (1) one network may hold at most maxPerNetwork buckets, so a single source can't fill the map; (2) when
+// the map is full, the least recently used bucket is evicted only if it would be full by now anyway (a new
+// bucket starts full, so that grants nothing; we look at that one bucket only, O(1)); (3) otherwise the key
+// shares an overflow lane, picked by hashing its network (or the key itself for user IDs).
+// bucketFor 返回 key 的桶，有空位就新建。内存必须有界，而「没有空位」的简单做法都不对：
 //   - 拒绝所有新键（收紧）：能造键的来源把 map 填满后，所有新来的正常客户端都进不来——全局拒绝服务；
 //   - 随便挪走一个旧桶：客户端可以不停换键，直到自己那个**空**桶被挪走，再回来拿一个满桶——绕过限流。
 //
-// 所以只挪最久没用的那个桶，而且只有它此刻本来就会是满的才挪（新桶从满开始，删掉它不多给任何令牌）。只看这一个桶（O(1)）；
-// 每个请求扫 10 万个桶本身就成了拒绝服务。它还没补满的话，新键就进共享的溢出桶，直到清理或时间腾出空位。
+// 所以：(1) 一个网段最多占 maxPerNetwork 个桶，单个来源填不满 map；(2) map 满了，只有最久没用的桶此刻本来就会是满的才挪走它
+// （新桶从满开始，所以不多给令牌；只看这一个桶，O(1)）；(3) 否则这个键共用一条溢出通道，按它的网段（用户 ID 就按键本身）哈希选出。
 func (l *Limiter) bucketFor(key string, now time.Time) *bucket {
 	if el := l.buckets[key]; el != nil {
 		l.lru.MoveToFront(el) // just used 刚用过
 		return el.Value.(*bucket)
 	}
-	if len(l.buckets) >= l.maxKeys {
-		oldest := l.lru.Back()
-		if !l.fullBy(oldest.Value.(*bucket), now) {
-			l.logFull(now)
-			return l.overflow
+	nw := ""
+	if l.network != nil {
+		nw = l.network(key)
+		if l.perNet[nw] >= l.maxPerNw {
+			l.logNoRoom(now, "network at its cap")
+			return l.overflowFor(nw)
 		}
-		l.lru.Remove(oldest)
-		delete(l.buckets, oldest.Value.(*bucket).key)
 	}
-	b := &bucket{key: key, tokens: float64(l.cfg.Burst), last: now} // a new key starts with a full bucket 新键从满桶开始
+	if len(l.buckets) >= l.maxKeys {
+		oldest := l.lru.Back().Value.(*bucket)
+		if !l.fullBy(oldest, now) {
+			l.logNoRoom(now, "map full")
+			return l.overflowFor(cmp.Or(nw, key))
+		}
+		l.remove(oldest)
+	}
+	b := &bucket{key: key, net: nw, tokens: float64(l.cfg.Burst), last: now} // a new key starts with a full bucket 新键从满桶开始
 	l.buckets[key] = l.lru.PushFront(b)
+	if nw != "" {
+		l.perNet[nw]++
+	}
 	return b
+}
+
+// overflowFor picks the overflow lane for id with a keyed hash (the seed is secret and random per process).
+// overflowFor 用带密钥的哈希给 id 选溢出通道（seed 保密，每个进程随机）。
+func (l *Limiter) overflowFor(id string) *bucket {
+	return l.overflow[maphash.String(l.seed, id)%overflowLanes]
+}
+
+// remove deletes b from the map, the LRU list and its network's count. remove 把 b 从 map、LRU 链表和网段计数里删掉。
+func (l *Limiter) remove(b *bucket) {
+	l.lru.Remove(l.buckets[b.key])
+	delete(l.buckets, b.key)
+	if b.net != "" {
+		if l.perNet[b.net]--; l.perNet[b.net] == 0 {
+			delete(l.perNet, b.net) // keep this map bounded too 这个 map 也保持有界
+		}
+	}
 }
 
 // fullBy reports whether b would have refilled to Burst by now. fullBy 判断 b 到现在是否已经补满。
@@ -174,12 +230,12 @@ func (l *Limiter) fullBy(b *bucket, now time.Time) bool {
 	return b.tokens+now.Sub(b.last).Seconds()*l.cfg.Rate >= float64(l.cfg.Burst)
 }
 
-// logFull warns that new keys share the overflow bucket, at most once a minute while it lasts.
-// logFull 警告新键正在共用溢出桶，持续期间最多每分钟一次。
-func (l *Limiter) logFull(now time.Time) {
+// logNoRoom warns that new keys are using the overflow lanes, at most once a minute while it lasts.
+// logNoRoom 警告新键正在用溢出通道，持续期间最多每分钟一次。
+func (l *Limiter) logNoRoom(now time.Time, why string) {
 	if now.Sub(l.logged) >= fullLogEvery {
 		l.logged = now
-		slog.Warn("rate limiter full: new clients share one overflow bucket until idle entries expire", "max_keys", l.maxKeys)
+		slog.Warn("rate limiter: new clients share overflow buckets", "why", why, "max_keys", l.maxKeys)
 	}
 }
 
@@ -195,8 +251,7 @@ func (l *Limiter) evictIdle() {
 		if now.Sub(b.last) < l.idle {
 			return
 		}
-		l.lru.Remove(el)
-		delete(l.buckets, b.key)
+		l.remove(b)
 	}
 }
 
@@ -288,4 +343,17 @@ func ipKey(ip string) string {
 		return ip
 	}
 	return netip.PrefixFrom(addr, 64).Masked().String() // "2001:db8:1:2::/64"
+}
+
+// ipNetwork is the network an ipKey belongs to, for the per-network cap: an IPv4 /24 or an IPv6 /48 (a
+// typical site allocation, holding 65,536 /64s). unknownClient stays as it is.
+// ipNetwork 是 ipKey 所属的网段，用于每网段上限：IPv4 /24 或 IPv6 /48（常见的站点分配，含 65,536 个 /64）。unknownClient 保持原样。
+func ipNetwork(key string) string {
+	if p, err := netip.ParsePrefix(key); err == nil { // IPv6 keys are already a /64 IPv6 的键已经是 /64
+		return netip.PrefixFrom(p.Addr(), 48).Masked().String()
+	}
+	if a, err := netip.ParseAddr(key); err == nil && a.Is4() {
+		return netip.PrefixFrom(a, 24).Masked().String()
+	}
+	return key
 }

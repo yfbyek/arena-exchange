@@ -157,7 +157,7 @@ func run() int {
 	// The limiters' janitors delete idle buckets once a minute, so memory stays bounded; stopped after HTTP.
 	// 限流器的清理 goroutine 每分钟删一次闲置的桶，内存不会一直涨；HTTP 停了之后再停它们。
 	orderLimiter := api.NewLimiter(orderLimit, nil)
-	registerLimiter := api.NewLimiter(registerLimit, nil)
+	registerLimiter := api.NewIPLimiter(registerLimit, nil)
 	limitCtx, stopLimiters := context.WithCancel(context.Background())
 	defer stopLimiters()
 	var limitersDone sync.WaitGroup

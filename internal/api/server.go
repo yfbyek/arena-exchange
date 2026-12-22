@@ -24,10 +24,10 @@ type Deps struct {
 	TrustedProxies TrustedProxies
 	// Rate limits (TECH-SPEC §7.4). OrderLimiter: one bucket per user, shared by POST and DELETE /v1/orders.
 	// RegisterLimiter: one bucket per TCP peer IP on POST /v1/auth/register (trusted proxies exempt).
-	// nil → a limiter with the default limits (DefaultOrderLimit / DefaultRegisterLimit) and no janitor;
+	// Build RegisterLimiter with NewIPLimiter (per-network cap). nil → the default limits and no janitor;
 	// main passes its own and runs their janitors.
 	// 限流（技术方案 §7.4）。OrderLimiter：每个用户一个桶，POST 和 DELETE /v1/orders 共用。RegisterLimiter：注册接口每个 TCP 对端 IP
-	// 一个桶（受信任代理豁免）。为 nil → 用默认限额、没有清理 goroutine 的限流器；main 会传入自己的并运行清理。
+	// 一个桶（受信任代理豁免），用 NewIPLimiter 创建（有每网段上限）。为 nil → 默认限额、没有清理 goroutine；main 会传入自己的并运行清理。
 	OrderLimiter    *Limiter
 	RegisterLimiter *Limiter
 	Now             func() time.Time
@@ -53,7 +53,7 @@ func NewServer(addr string, deps Deps, opts ...config.Option) *server.Hertz {
 		deps.OrderLimiter = NewLimiter(DefaultOrderLimit, nil)
 	}
 	if deps.RegisterLimiter == nil {
-		deps.RegisterLimiter = NewLimiter(DefaultRegisterLimit, nil)
+		deps.RegisterLimiter = NewIPLimiter(DefaultRegisterLimit, nil)
 	}
 	a := &handlers{Deps: deps}
 
