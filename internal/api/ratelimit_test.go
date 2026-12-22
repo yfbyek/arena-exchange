@@ -111,27 +111,67 @@ func TestLimiterEvictsIdleBuckets(t *testing.T) {
 	require.Equal(t, 100*time.Minute, slow.idle)
 }
 
-func TestLimiterFullFailsClosed(t *testing.T) {
+// A full map evicts the least recently used bucket, so a new client is still served (no fail-closed lockout),
+// and memory stays at the cap. 满了以后挪走最久没用的桶，新客户端照样能用（不会一刀切拒绝），内存保持在上限。
+func TestLimiterFullEvictsLRU(t *testing.T) {
 	logs := captureLog(t)
 	clock := newFakeClock()
 	l := NewLimiter(RateLimit{Rate: 1, Burst: 5}, clock.now)
-	l.maxKeys = 2
-	for _, k := range []string{"a", "b"} {
+	l.maxKeys = 3
+	for _, k := range []string{"a", "b", "c"} {
 		ok, _ := l.Allow(k)
 		require.True(t, ok)
 	}
-	for range 3 {
-		ok, wait := l.Allow("c")
-		require.False(t, ok, "a new key is refused when the map is full 满了以后新键被拒绝")
-		require.Equal(t, janitorInterval, wait)
-	}
-	require.Equal(t, 1, strings.Count(logs(), "rate limiter full"), "logged once, not per request 只记一次日志，不是每个请求都记")
-	ok, _ := l.Allow("a")
-	require.True(t, ok, "known keys keep working 已有的键照常工作")
+	l.Allow("a") // a is now the most recent; b is the least recent a 变成最新；b 是最久没用的
 
-	clock.advance(limiterIdle) // a and b go idle; the janitor makes room a 和 b 闲置了；清理后腾出空位
-	l.evictIdle()
-	ok, _ = l.Allow("c")
+	ok, _ := l.Allow("d")
+	require.True(t, ok, "a new client is served even though the map was full 满了新客户端也能用")
+	require.Equal(t, 3, l.size())
+	require.False(t, l.has("b"), "the least recently used bucket made room 最久没用的桶被挪走")
+	require.True(t, l.has("a") && l.has("c") && l.has("d"))
+
+	for _, k := range []string{"e", "f", "g"} { // more evictions within the minute: still one log line 一分钟内多次挪走：仍只记一行
+		l.Allow(k)
+	}
+	require.Equal(t, 3, l.size())
+	require.Equal(t, 1, strings.Count(logs(), "rate limiter full"), "logged at most once a minute 最多每分钟记一次")
+}
+
+// A flood of keys in the register limiter does not touch the order limiter: separate maps, separate caps.
+// 注册限流器被大量键灌满，不影响下单限流器：各自的 map、各自的上限。
+func TestFullRegisterLimiterLeavesOrdersAlone(t *testing.T) {
+	clock := newFakeClock()
+	register := NewLimiter(DefaultRegisterLimit, clock.now)
+	register.maxKeys = 10
+	orders := NewLimiter(RateLimit{Rate: 1, Burst: 1}, clock.now)
+	ok, _ := orders.Allow("user-1")
+	require.True(t, ok)
+	for i := range 1000 {
+		register.Allow(fmt.Sprintf("198.51.100.%d", i))
+	}
+	require.Equal(t, 10, register.size())
+	ok, _ = orders.Allow("user-1")
+	require.False(t, ok, "user-1's empty bucket was not evicted by the register flood user-1 的空桶没有被注册洪水挤掉")
+}
+
+// IPv6 peers are keyed by their /64; IPv4 and the unknown bucket by themselves.
+// IPv6 对端按 /64 分桶；IPv4 和 unknown 桶按自身。
+func TestIPKey(t *testing.T) {
+	require.Equal(t, "2001:db8:1:2::/64", ipKey("2001:db8:1:2:aaaa::1"))
+	require.Equal(t, ipKey("2001:db8:1:2::1"), ipKey("2001:db8:1:2:ffff:ffff:ffff:ffff"))
+	require.NotEqual(t, ipKey("2001:db8:1:2::1"), ipKey("2001:db8:1:3::1"))
+	require.Equal(t, "203.0.113.7", ipKey("203.0.113.7"))
+	require.Equal(t, unknownClient, ipKey(unknownClient))
+
+	// Through classify + RateLimitIP's key: two addresses of one /64 share a bucket.
+	// 经过 classify 和 RateLimitIP 的键：同一 /64 的两个地址共用一个桶。
+	l := NewLimiter(RateLimit{Rate: 1, Burst: 1}, newFakeClock().now)
+	var none TrustedProxies
+	ok, _ := l.Allow(ipKey(none.classify("2001:db8::1").ip))
+	require.True(t, ok)
+	ok, _ = l.Allow(ipKey(none.classify("2001:db8::beef").ip))
+	require.False(t, ok, "same /64, same bucket 同一 /64，同一个桶")
+	ok, _ = l.Allow(ipKey(none.classify("::ffff:192.0.2.1").ip)) // IPv4-mapped → 192.0.2.1
 	require.True(t, ok)
 }
 
