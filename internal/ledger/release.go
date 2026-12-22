@@ -2,7 +2,10 @@ package ledger
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"strconv"
 )
 
 // holdReleasedPayload is the HoldReleased outbox event. holdReleasedPayload 是 HoldReleased 事件内容。
@@ -30,34 +33,80 @@ type holdReleasedPayload struct {
 // 冻结 −金额 / 可用 +金额，状态改成 cancelled（或 rejected），held_remaining 置 0。
 // 错误：不是该用户的订单 → ErrOrderNotFound；已成交/已撤/已拒 → ErrOrderNotOpen。
 func (l *Ledger) ReleaseHold(ctx context.Context, r Release) error {
-	// TODO(owner): write this function. 这个函数由你来写。
-	//
-	// Hints — the same 5 steps as PlaceOrder (orders.go) and SettleTrade (settle.go); copy their shape.
-	// 提示：和 PlaceOrder（orders.go）、SettleTrade（settle.go）一样的五步，照它们的结构写。
-	//
-	//  0. asset, amount, err := holdFor(r.Side, r.LimitPrice, r.RemainingQty)
-	//     buy → Quote(LimitPrice, RemainingQty) USDT (the LIMIT price, not the trade price); sell → RemainingQty BTC.
-	//     New status: StatusRejected if r.Reason == "rejected", else StatusCancelled.
-	//     买单按限价算 USDT（不是成交价），卖单是剩余 BTC 数量。原因 rejected → rejected，否则 cancelled。
-	//     tx, err := l.db.BeginTx(ctx, nil); defer tx.Rollback()
-	//  1. jid, dup, err := insertJournal(ctx, tx, "release", "order", <order id as string>, "release:<order_id>")
-	//     dup → return nil (already released 已经解冻过).
-	//     Lock: acct := l.accountID(ctx, tx, r.UserID, asset); lockAccounts(ctx, tx, acct) — account BEFORE
-	//     the order row, same order as SettleTrade, so they can't deadlock. 先锁账户再锁订单，和结算顺序一致。
-	//     Load the order: SELECT user_id, side, status, held_remaining FROM orders WHERE id = ? FOR UPDATE
-	//       no row, or user_id != r.UserID → ErrOrderNotFound   (don't reveal other users' orders 不泄露别人的订单)
-	//       status not new / partially_filled → ErrOrderNotOpen
-	//       (recommended) held_remaining != amount → return an error: never move a wrong amount 金额对不上就报错
-	//  2–3. move(ctx, tx, jid, acct, asset, bucketHeld, -amount)
-	//       move(ctx, tx, jid, acct, asset, bucketAvailable, +amount)   // move skips 0 and writes the entry 会跳过 0 并写分录
-	//  4. UPDATE orders SET status = ?, held_remaining = 0 WHERE id = ?
-	//  5. writeOutbox(ctx, tx, "HoldReleased", <order id as string>, holdReleasedPayload{…}); return tx.Commit()
-	//
-	// Done when `go test ./internal/ledger/ -race -count=1` is all green, in particular:
-	// 下面这些测试全部通过就算完成：
-	//   TestReleaseHoldBuy, TestReleaseHoldSell, TestReleaseHoldIdempotent, TestReleaseHoldRejectedStatus,
-	//   TestReleaseAfterPartialFillAtBetterPrice (Review Focus 1), TestReleaseHoldFilledOrder,
-	//   TestReleaseHoldOtherUsersOrder — each ends with a full Reconcile. 每个测试最后都会跑完整对账。
-	// Background: docs/learn/02-sql-mysql.md, "How our code does it 我们的代码怎么做".
-	return errors.New("TODO(owner): implement ReleaseHold")
+	asset, amount, err := holdFor(r.Side, r.LimitPrice, r.RemainingQty)
+	if err != nil {
+		return err
+	}
+	newStatus := StatusCancelled // "user" or "self_trade" 用户撤单或防自成交
+	if r.Reason == "rejected" {
+		newStatus = StatusRejected // engine never saw the order 引擎根本没收到这张单
+	}
+
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // any error below undoes the journal too 下面任何错误都会连 journal 一起撤销
+
+	// 1. Journal; already released → nil. 1. journal；已解冻过 → 返回 nil。
+	jid, dup, err := insertJournal(ctx, tx, "release", "order", strconv.FormatInt(r.OrderID, 10),
+		fmt.Sprintf("release:%d", r.OrderID))
+	if err != nil || dup {
+		return err
+	}
+
+	// Lock the account FIRST, then the order — the same order SettleTrade uses (accounts, then orders),
+	// so a release and a settlement of the same order can never deadlock.
+	// 先锁账户再锁订单，和 SettleTrade 的顺序（先账户后订单）一致，同一张单的解冻和结算不会死锁。
+	acct, err := l.accountID(ctx, tx, r.UserID, asset)
+	if err != nil {
+		return err
+	}
+	if err := lockAccounts(ctx, tx, acct); err != nil {
+		return err
+	}
+	var owner, heldRemaining int64
+	var side, status string
+	err = tx.QueryRowContext(ctx,
+		`SELECT user_id, side, status, held_remaining FROM orders WHERE id = ? FOR UPDATE`, r.OrderID).
+		Scan(&owner, &side, &status, &heldRemaining)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && owner != r.UserID) {
+		return ErrOrderNotFound // someone else's order looks missing 别人的订单看起来就是不存在
+	}
+	if err != nil {
+		return fmt.Errorf("load order %d: %w", r.OrderID, err)
+	}
+	if status != StatusNew && status != StatusPartiallyFilled {
+		return ErrOrderNotOpen
+	}
+	// Cross-check: what the caller asks to release must equal what the order still holds. If not,
+	// something upstream is wrong; refuse rather than move the wrong amount of money.
+	// 交叉核对：要解冻的金额必须等于订单仍冻结的金额。不一致说明上游出错了，宁可报错也不动错钱。
+	if side != r.Side || heldRemaining != amount {
+		return fmt.Errorf("release order %d: asked %s %d, order holds %s %d (bug)",
+			r.OrderID, r.Side, amount, side, heldRemaining)
+	}
+
+	// 2–3. held −amount, available +amount (both zero-safe via move). 2–3. 冻结 −金额，可用 +金额。
+	if err := move(ctx, tx, jid, acct, asset, bucketHeld, -amount); err != nil {
+		return err
+	}
+	if err := move(ctx, tx, jid, acct, asset, bucketAvailable, amount); err != nil {
+		return err
+	}
+
+	// 4. Close the order. 4. 关闭订单。
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE orders SET status = ?, held_remaining = 0 WHERE id = ?`, newStatus, r.OrderID); err != nil {
+		return fmt.Errorf("close order %d: %w", r.OrderID, err)
+	}
+
+	// 5. Outbox. 5. 写 outbox。
+	if err := writeOutbox(ctx, tx, "HoldReleased", strconv.FormatInt(r.OrderID, 10), holdReleasedPayload{
+		OrderID: r.OrderID, UserID: r.UserID, Side: r.Side, Asset: asset, Amount: amount,
+		Status: newStatus, Reason: r.Reason,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

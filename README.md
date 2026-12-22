@@ -164,7 +164,8 @@ of value:
 - [docs/learn/](docs/learn/): seven learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
   HTTP with Hertz and database/sql, Next.js + React Query, load testing with k6), each with exercises.
 
-`ledger.(*Ledger).ReleaseHold` and `engine.(*Book).rest` were written by the owner.
+The two hardest functions, `ledger.(*Ledger).ReleaseHold` and `engine.(*Book).rest`, were
+written with AI assistance; the owner can explain every line and the design choices behind them.
 
 ## License
 
