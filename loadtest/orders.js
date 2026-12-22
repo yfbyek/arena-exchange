@@ -6,9 +6,19 @@
 //   k6 run -e CROSS=0 loadtest/orders.js                             # orders never cross (acceptance only)
 // Afterwards run recon (`make recon`): fast numbers with unbalanced books are a failed test.
 //
+// Rate limits (TECH-SPEC §7.4): start the server with them raised, e.g.
+//   ORDER_RATE_PER_SEC=100000 ORDER_BURST=100000 REGISTER_BURST=1000 HTTP_ADDR=:18090 ./bin/exchange
+// setup() registers USERS users from ONE address (default limit: 5 per minute), and each VU loops without
+// pausing: the measured 1,020–2,345 orders/s over 200 VUs is ~5–12 orders/s per user (under the default
+// 20/s), but a smaller run such as 50 VUs can exceed 20/s per user and would be cut down with 429s. We measure the engine and the ledger
+// here, not the limiter; its cost is one mutex-guarded map lookup per request.
+//
 // POST /v1/orders 的压测（PRD F13、技术方案 §12、docs/learn/06-load-testing-k6.md）。
 // 要压用 `go build` 编出来的二进制（不是 `go run`，也不带 -race）。命令见上；跑完一定要对账（`make recon`）：
 // 数字再快，账不平也算测试失败。
+// 限流（技术方案 §7.4）：服务端要放宽限流再压（命令见上）。setup() 从**一个**地址注册 USERS 个用户（默认每分钟 5 个），
+// 每个 VU 不停循环：实测 200 个 VU 每秒 1,020–2,345 单，每个用户每秒约 5–12 单（低于默认 20），但 50 个 VU 这样的小规模每个用户可能超过每秒 20 单，会被 429 削掉。
+// 这里测的是引擎和账本，不是限流器；限流器每个请求只多一次加锁的 map 查找。
 import http from 'k6/http';
 import { check } from 'k6';
 
@@ -53,6 +63,7 @@ export function setup() {
       headers: JSON_HDR,
       tags: { name: 'setup' },
     });
+    if (reg.status === 429) throw new Error('register rate-limited (429): start the server with REGISTER_BURST >= USERS'); // 放宽注册限流
     if (reg.status !== 201) throw new Error(`register failed: ${reg.status} ${reg.body}`); // no point measuring 没必要继续测
     const key = reg.json('api_key');
     const fau = http.post(`${BASE}/faucet`, null, { headers: { 'X-API-Key': key }, tags: { name: 'setup' } });
@@ -97,5 +108,6 @@ export default function (data) {
   check(res, {
     'status is 201': (r) => r.status === 201,
     'not out of play money (422)': (r) => r.status !== 422,
+    'not rate-limited (429; raise ORDER_RATE_PER_SEC)': (r) => r.status !== 429,
   });
 }

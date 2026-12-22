@@ -54,6 +54,13 @@ services:
       # （技术方案 §7.2）。从不读 X-Forwarded-For（Next 会把浏览器自己写的值原样转发）。不豁免整个子网：在 Docker Desktop 上，
       # 访问已发布端口的宿主机客户端可能来自网络的网关地址。
       TRUSTED_PROXIES: 172.29.40.10
+      # Rate limits (TECH-SPEC §7.4); empty = the defaults (orders 20/s burst 40 per user, register 5/min
+      # burst 5 per client IP). Browsers come through the trusted web container, so only the per-user order
+      # limit applies to them. 限流；为空 = 默认值。浏览器经受信任的 web 容器访问，所以对它们只有按用户的下单限流生效。
+      ORDER_RATE_PER_SEC: ${ORDER_RATE_PER_SEC:-}
+      ORDER_BURST: ${ORDER_BURST:-}
+      REGISTER_RATE_PER_MIN: ${REGISTER_RATE_PER_MIN:-}
+      REGISTER_BURST: ${REGISTER_BURST:-}
     ports: ["127.0.0.1:${API_PORT:-8080}:8080"]
     networks: [default, edge] # default: reaches mysql; edge: reached by web 默认网络连 mysql；edge 网络给 web 访问
     depends_on:

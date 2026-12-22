@@ -418,11 +418,12 @@ IDs are returned as **strings** (int64 > 2^53 breaks JS). ID 用字符串返回�
 | `ORDER_NOT_FOUND` | 404 | not yours or doesn't exist 不存在或不是你的 |
 | `EMAIL_TAKEN` / `FAUCET_ALREADY_CLAIMED` / `ORDER_NOT_OPEN` / `CLIENT_ORDER_ID_TAKEN` | 409 | conflict 冲突（`CLIENT_ORDER_ID_TAKEN`: same client_order_id with a different Idempotency-Key 同一 client_order_id 配了不同幂等键） |
 | `INSUFFICIENT_FUNDS` | 422 | not enough available 可用余额不足 |
+| `RATE_LIMITED` | 429 | too many orders/cancels for this user, or registrations from this client IP (§7.4); header `Retry-After` (whole seconds ≥ 1) 请求太频繁，带 Retry-After |
 | `BUSY` | 503 | engine queue full, retry later (§8); for the stream: a stream limit is reached (§7.2) 引擎队列满，稍后重试；推送：达到连接上限 |
 | `TIMEOUT` | 504 | engine/settler didn't answer in time (cancel 5s, book 2s) 超时 |
 | `INTERNAL` | 500 | anything else (logged with request_id) 其他，按 request_id 查日志 |
 
-Middleware order 中间件顺序: request ID → access log (redacts `X-API-Key`, `X-Admin-Key`; no bodies on `/auth/*`) → auth → handler.
+Middleware order 中间件顺序: request ID → access log (redacts `X-API-Key`, `X-Admin-Key`; no bodies on `/auth/*`) → auth → rate limit (§7.4, on the order and register routes) → handler.
 
 ### 7.2 Market stream (SSE) 行情推送
 
@@ -530,6 +531,75 @@ TRUSTED_PROXIES 的作用（逗号分隔的 IP/CIDR，默认为空）：TCP 对�
 **Why 为什么:** a hand-written spec is readable and reviewable, but it rots unless something checks it; the contract test
 checks the server, generated types check the client at compile time. 手写规范好读好审，但没人检查就会过时；契约测试管服务端，生成类型在编译期管前端。
 
+### 7.4 Rate limits 限流
+
+How do we stop someone spamming orders? A **token bucket** per key in front of the handlers. Code:
+`internal/api/ratelimit.go`. 怎么防止有人狂刷下单？在处理函数前面放每个键一个的**令牌桶**。
+
+| Route 路由 | Key 按什么分桶 | Default 默认 | Env |
+|---|---|---|---|
+| `POST /v1/orders` + `DELETE /v1/orders/{id}` (one shared bucket 共用一个桶) | authenticated user ID 用户 ID | 20/s, burst 40 | `ORDER_RATE_PER_SEC`, `ORDER_BURST` |
+| `POST /v1/auth/register` | TCP peer IP (IPv6: its /64), trusted proxies exempt 对端 IP，IPv6 按 /64，受信任代理豁免 | 5/min, burst 5 | `REGISTER_RATE_PER_MIN`, `REGISTER_BURST` |
+
+`0` or unset = the default; a negative or non-integer value stops startup. Over the limit: **429 `RATE_LIMITED`** in the
+normal error body plus `Retry-After` (whole seconds, rounded up, ≥ 1). 0 或不设 = 默认值；负数或非整数启动失败。超限回 429 并带 Retry-After。
+
+- **The bucket 桶:** holds at most `burst` tokens and refills at `rate` per second, computed lazily on each call from the
+  time since the last one: `tokens = min(burst, tokens + elapsed × rate)`. A request takes one token; empty → 429 with
+  `Retry-After = ceil((1 − tokens) / rate)`. So a client can send `burst` requests at once, then `rate` per second.
+  桶最多 burst 个令牌，每秒补 rate 个（每次调用时按时间差算），一个请求拿一个；空了就 429。
+- **Allow, not Wait 用 Allow 不用 Wait:** we answer at once instead of parking the request until a token arrives; waiting
+  would keep a spammer's goroutines and sockets alive on our server. 立刻回答，不让请求排队等令牌。
+- **Hand-written, not `golang.org/x/time/rate` 自己写:** a few lines of arithmetic, no new dependency, an injectable clock
+  for exact tests, and `Retry-After` falls out of the same formula. `x/time/rate` would be equally correct
+  (`Allow()` / `Reserve().Delay()`). 几行算术，不加依赖，时钟可注入。
+- **Before everything else 在一切之前:** the limiter is route middleware after auth and before the handler, so a limited
+  request does no idempotency lookup, no hold and no insert; it does **not** consume its Idempotency-Key, and the same key
+  works after `Retry-After`. Only the auth lookup (one indexed `SELECT`) has run. 被限流的请求不查幂等键、不冻结、不写库，
+  也不占用它的幂等键；只跑过鉴权查询。
+- **Per user, not per IP, for orders 下单按用户:** the API key is the identity we trust; users behind one NAT or our Next
+  proxy are not lumped together, and one user can't escape the limit by changing IP. Place and cancel share a bucket so a
+  place/cancel loop is limited as a whole. 按用户：同一 NAT 或代理后的用户不会被算在一起，换 IP 也逃不掉；下单撤单共用一个桶。
+- **Register per client IP 注册按客户端 IP:** there is no user yet. Same peer classification as the stream cap (§7.2): the
+  TCP peer, never `X-Forwarded-For`; unparsable peers share one limited bucket. IPv6 peers are keyed by their **/64**: a
+  host is usually given a whole /64 (2^64 addresses), so per-address buckets would give it endless fresh ones.
+  注册还没有用户，按 TCP 对端 IP；IPv6 按 /64，否则一台主机能换出无数个新桶。
+- **Honest limitation 坦白的限制:** behind our Next proxy every browser has the proxy's IP, so the proxy (listed in
+  `TRUSTED_PROXIES`, as compose and the Playwright config do) is exempt and browsers registering through it have **no
+  per-client register limit**. Per-client limits on unauthenticated routes belong at the edge in production (reverse
+  proxy / CDN / WAF). Direct clients (curl, scripts on the API port) are fully limited. 经 Next 代理注册没有按客户端的限制；
+  生产环境放在边缘做。直连接口的客户端完全受限。
+- **Memory 内存:** buckets live in a map behind one mutex plus an LRU list (most recently used in front). A janitor goroutine
+  (started in `main`, stopped on shutdown) deletes buckets idle for 10 min, or longer if a bucket takes longer to refill.
+  At most 100,000 buckets per limiter (~15 MB). The order and register limiters have separate maps and caps, so a register
+  flood can't touch order buckets. 一把锁加 LRU 链表；闲置 10 分钟由清理 goroutine 删除；每个限流器最多 10 万个桶；下单和注册各自独立。
+- **When there is no room 没有空位时** (security review 12-22, three rounds): the easy answers are wrong. Refusing every
+  new key (fail closed) lets one source that can mint keys lock every new honest client out — a global DoS. Evicting
+  any old bucket lets a client churn keys until its own **empty** bucket is evicted and come back with a full one — a
+  bypass. One shared overflow bucket can be drained by one attacker. What we do:
+  1. **Per-network cap 每网段上限:** in the register limiter one IPv4 /24 or IPv6 /48 holds at most 256 buckets, so a single
+     source can't fill the map. 单个来源填不满 map。
+  2. **Evict only refilled buckets 只挪已补满的桶:** when the map is full, the least recently used bucket is evicted only if it
+     **would be full by now** (`tokens + elapsed × rate ≥ burst`); a new bucket starts full, so that grants nothing (O(1):
+     only the LRU end is checked). 新桶从满开始，所以不多给令牌。
+  3. **Overflow lanes 溢出通道:** otherwise the key uses one of **64 overflow buckets**, each with a single client's limit,
+     picked by a keyed hash (`hash/maphash`, random seed per process) of its network (user ID for orders), so attackers
+     can't aim at a lane and an honest newcomer rarely shares one with them. Existing keys keep their own buckets.
+     Logged at most once a minute. 其余的键进 64 条溢出通道之一（带随机密钥的哈希选通道，每条一个客户端的限额）；已有的键不受影响。
+
+  Nobody ever gets more than the configured rate from their own bucket (no bypass), and memory stays bounded.
+  **Residual trade-off 剩下的代价:** an attacker spread over many networks can fill the map and keep the overflow lanes
+  busy, so **new** clients may see 429s until the janitor frees room; clients that already have a bucket are unaffected.
+  Production would add limits at the edge (CDN/WAF) and a shared store. 分布在很多网段的攻击者仍能让**新**客户端收到 429，
+  直到清理腾出空位；已有桶的客户端不受影响。生产环境要在边缘加限流并用共享存储。
+- **Single instance 单实例:** the buckets are in this process's memory. With N API instances behind a load balancer each
+  has its own buckets, so a user could get up to N × the limit. Then the state moves to a shared store (Redis with one
+  atomic Lua script per request) or the limit moves to the gateway. 多实例时用户最多拿到 N 倍；那时把状态放进 Redis 或交给网关。
+- **Load tests 压测:** k6 (`loadtest/orders.js`) registers 200 users from one address and loops without pausing, so the
+  benchmark server is started with the limits raised (`ORDER_RATE_PER_SEC=100000 ORDER_BURST=100000 REGISTER_BURST=1000`):
+  the benchmark measures the engine and ledger, not the limiter. `make e2e` and Playwright pass with the default limits.
+  压测服务端调大限额；e2e 和 Playwright 用默认限额照样通过。
+
 ---
 
 ## 8. Concurrency model 并发模型
@@ -584,7 +654,7 @@ Graceful shutdown: stop HTTP → close engine input → drain settler → close 
 |---|---|
 | MySQL | `mysql:8.0` (cached), host **3307**, DBs `arena` + `arena_test` |
 | API | `127.0.0.1:8080` (`HTTP_ADDR`; loopback only, the container uses `:8080`) · Web `:3000` |
-| Env (`.env.example`) | `DB_DSN`, `TEST_DB_DSN`, `HTTP_ADDR`, `ADMIN_KEY`, `TRUSTED_PROXIES` (§7.2) |
+| Env (`.env.example`) | `DB_DSN`, `TEST_DB_DSN`, `HTTP_ADDR`, `ADMIN_KEY`, `TRUSTED_PROXIES` (§7.2), `ORDER_RATE_PER_SEC`, `ORDER_BURST`, `REGISTER_RATE_PER_MIN`, `REGISTER_BURST` (§7.4) |
 
 ```makefile
 make up        # start MySQL 启动 MySQL
@@ -614,7 +684,7 @@ gofmt, vet, `go test -race`, e2e, web lint + build and the image build.
 | `engine` | priority, partial fill, cancel, STP, determinism (same cmds → same trades), property test (book never crossed; filled ≤ qty) over random sequences | no |
 | `ledger` | concurrent holds (50 / 100 → exactly 50), idempotent repeat, settle worked example (§3.3c) exact numbers, release, faucet once/day, **recon clean after 1,000 random trades across 100 accounts**; `SettleBatch`: mixed batch in order, duplicates inside/across batches, one bad event rolls back all, batches beside concurrent orders without deadlock | yes (`arena_test`) |
 | `settler` | retry in order, cancel reply once, `SETTLER_STUCK`; batching: queued events form one batch, cap at `MaxBatch`, lone event not batched, failed batch falls back one by one, stuck event blocks the rest — with a fake ledger. Plus one run through the **real engine + MySQL**: replies only after commit, open orders == engine book, recon ok | fake: no · integration: yes |
-| `api` | one happy path per endpoint + each error code + missing Idempotency-Key; **contract test** against openapi.yaml (§7.3); stream hub and handler: changes, slow client, limits, trusted proxies, disconnect, lifetime, write deadline, shutdown | yes |
+| `api` | one happy path per endpoint + each error code + missing Idempotency-Key; **contract test** against openapi.yaml (§7.3); stream hub and handler: changes, slow client, limits, trusted proxies, disconnect, lifetime, write deadline, shutdown; rate limiter: burst, refill (fake clock), per-key isolation, idle eviction, full map (overflow, no refill by churn), IPv6 /64, 41st order → 429 with no rows or holds, register limit, trusted-proxy exemption | yes (limiter unit tests: no) |
 | e2e | `scripts/e2e.sh`: register 2 users → faucet → cross orders → check balances → recon ok | yes |
 | web | Vitest: format/validate/depth/tick helpers · Playwright: hold → cancel, form validation, two users crossing (click-to-fill), 375 px layout | browser tests: yes |
 | load | k6 `orders.js`, 200 VUs × 60s | yes |
@@ -652,3 +722,22 @@ Ledger/API tests truncate tables between tests and skip with a clear message if 
 18. **"How do you know the docs match the code?" 怎么保证文档和代码一致？** — the contract test validates every real response against
     openapi.yaml and checks routes ↔ spec both ways; frontend types are generated from the same file and CI fails if they're
     stale (§7.3). 契约测试校验真实响应；前端类型由同一份规范生成。
+19. **"How do you stop someone spamming orders?" 怎么防止有人狂刷下单？** — a token bucket per user on place + cancel (20/s, burst
+    40): 429 `RATE_LIMITED` with `Retry-After`, answered before the handler, so no hold, no row, no idempotency key used (§7.4).
+    每个用户一个令牌桶，在处理函数之前回 429，不冻结、不写库、不占幂等键。
+20. **"Token bucket vs fixed window vs sliding window?" 令牌桶、固定窗口、滑动窗口怎么选？** — a fixed window ("20 per calendar
+    second") lets 2× through at a window edge (20 at 0.99 s + 20 at 1.01 s); a sliding-window log is exact but stores every
+    timestamp; a sliding-window counter approximates it with two counters. A token bucket stores two numbers per key, allows a
+    controlled burst, then a steady rate, and gives `Retry-After` from one formula. 固定窗口在边界能放过两倍；滑动窗口日志精确但要存
+    每个时间戳；令牌桶每个键两个数，允许可控的突发，再稳定限速。
+21. **"Why limit before idempotency handling?" 为什么在幂等处理之前限流？** — a limited request must have no effect: had it stored
+    its key, the retry would replay a refusal instead of placing the order. Being first also makes refusing cheap: no
+    transaction, no lock. 被限流的请求必须毫无影响；放在最前面拒绝也最便宜。
+22. **"Why per user and not per IP?" 为什么按用户不按 IP？** — the API key is the identity; IPs are shared (NAT, our proxy) and
+    cheap to change. Register has no user yet, so it is per IP (IPv6 by /64), with the proxy caveat of §7.4. API key 才是身份。
+23. **"An attacker makes millions of keys — what happens to memory?" 攻击者造出几百万个键，内存怎么办？** — capped at 100,000 buckets,
+    256 per /24 or /48; when full, only an already-refilled LRU bucket is evicted, else new keys share 64 hashed overflow lanes:
+    bounded memory, no lockout of existing users, no free refill by churning keys; new clients can still be slowed by a
+    distributed flood (§7.4). 有上限；满了只挪已补满的桶，否则新键进哈希选出的溢出通道；分布式洪水仍会拖慢新客户端。
+24. **"What changes with several API instances?" 多个实例时怎么办？** — in-memory buckets would give N × the limit; move the
+    bucket into Redis (one atomic Lua script per request) or into the API gateway. 内存桶会变成 N 倍；放进 Redis 或网关。

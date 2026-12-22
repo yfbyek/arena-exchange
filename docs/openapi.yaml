@@ -22,7 +22,8 @@ info:
 
     **Rate limits.** Token buckets: placing and cancelling orders share one bucket per user (default 20
     requests/s, bursts of 40); registering is limited per client IP (default 5 per minute, bursts of 5;
-    counted by the TCP peer address, X-Forwarded-For is ignored, a configured trusted proxy is exempt).
+    counted by the TCP peer address, IPv6 by its /64; X-Forwarded-For is ignored; a configured trusted
+    proxy is exempt).
     Over the limit: 429 `RATE_LIMITED` with a `Retry-After` header (whole seconds). A limited request is
     refused before anything else happens, so it does not use up its Idempotency-Key: retry with the same key.
 
