@@ -108,7 +108,7 @@ Needs Docker, Go 1.26, Node + pnpm (for the page) and k6 (for the load test).
 
 ```bash
 make up && make migrate && make test   # MySQL on :3307, schema into arena + arena_test (wipes them), all Go tests with -race
-make run                               # terminal 1: build and run the API on :8080
+make run                               # terminal 1: build and run the API on 127.0.0.1:8080
 make web                               # terminal 2: http://localhost:3000/trade (first time: cd web && pnpm install)
 make e2e                               # builds and starts its own server on :18080; needs an empty book (make migrate first)
 ```

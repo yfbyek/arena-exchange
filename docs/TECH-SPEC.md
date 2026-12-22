@@ -413,7 +413,7 @@ Graceful shutdown: stop HTTP → close engine input → drain settler → close 
 | Thing | Value |
 |---|---|
 | MySQL | `mysql:8.0` (cached), host **3307**, DBs `arena` + `arena_test` |
-| API | `:8080` · Web `:3000` |
+| API | `127.0.0.1:8080` (`HTTP_ADDR`; loopback only, the container uses `:8080`) · Web `:3000` |
 | Env (`.env.example`) | `DB_DSN`, `TEST_DB_DSN`, `HTTP_ADDR`, `ADMIN_KEY` |
 
 ```makefile
