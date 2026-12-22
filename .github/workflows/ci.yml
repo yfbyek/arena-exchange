@@ -112,7 +112,73 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
+      - run: pnpm test # Vitest unit tests (lib/*.test.ts) 单元测试
       - run: pnpm build
+
+  # The /trade page in a real browser against the real API and MySQL (web/playwright.config.ts starts the
+  # Go API and the built Next.js app itself). Learning notes: docs/learn/10-frontend-testing-and-ux.md.
+  # 用真实浏览器测 /trade 页面，后面是真实的接口和 MySQL（web/playwright.config.ts 自己启动 Go 接口和构建好的 Next.js）。
+  browser:
+    name: Browser (Playwright e2e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      E2E_DB_DSN: root:root@tcp(127.0.0.1:3306)/arena?parseTime=true&loc=UTC
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      # An empty arena DB with the schema: the browser tests need an empty order book.
+      # 建好表的空 arena 库：浏览器测试需要一个空的订单簿。
+      - name: Create arena and apply the schema
+        run: |
+          docker exec -e MYSQL_PWD=root ${{ job.services.mysql.id }} mysql -uroot -e "CREATE DATABASE arena"
+          docker exec -i -e MYSQL_PWD=root ${{ job.services.mysql.id }} mysql -uroot arena < migrations/001_init.sql
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: web
+
+      # Chromium only, plus the Linux libraries it needs (--with-deps). 只装 Chromium 和它需要的系统库。
+      - run: pnpm exec playwright install --with-deps chromium
+        working-directory: web
+
+      - run: pnpm test:e2e
+        working-directory: web
+
+      # On failure, keep the HTML report (with traces and screenshots) and the API log for download.
+      # 失败时保留 HTML 报告（含操作录像和截图）和接口日志，供下载查看。
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report/
+            bin/e2e-api.log
+          retention-days: 7
 
   # `make demo` must keep working: build both images the way compose does (no push, nothing started).
   # `make demo` 要一直能用：用 compose 的方式构建两个镜像（不推送，也不启动）。
