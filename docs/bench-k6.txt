@@ -127,3 +127,225 @@ After run 2 (settler drained):  go run ./cmd/recon
   "ok": true,
   "mismatches": []
 }
+
+
+######################################################################################################
+2026-12-22 — BATCH SETTLEMENT: before / after (TECH-SPEC §6.4, docs/learn/08-batch-settlement.md)
+2026-12-22 — 批量结算前后对比
+######################################################################################################
+
+Same machine, MySQL, Go and k6 as above (MySQL 8.0.46, innodb_flush_log_at_trx_commit=1, sync_binlog=1).
+Each run: fresh database (drop/create + migrations/001_init.sql), server built with `go build` from an exact
+commit, HTTP_ADDR=127.0.0.1:18092, ADMIN_KEY set, then
+  k6 run -e BASE_URL=http://127.0.0.1:18092 -e CROSS=<0|1> loadtest/orders.js
+then wait until the trades count stops changing (settler drained), then GET /v1/admin/reconciliation.
+Runs were back to back, 12:33–12:49 +08. Noise: other worktrees were building on this machine at the same
+time (1-minute load average 3.3 at the start, up to 11.5 during c0-final and c1-interp), so treat single
+numbers as ±10%; the CROSS=1 before/final pair was run twice to show the spread.
+
+Binaries 二进制:
+  before        main 36c0298 — one transaction per event 每个事件一个事务
+  interp only   36c0298 + the InterpolateParams/outbox-string change of 4afb3ed, no batching 只开客户端插值
+  batch only    16304b4 — SettleBatch + drained batches (MaxBatch 256), driver default (prepared statements)
+  final         4afb3ed — batching + InterpolateParams
+
+How the columns were measured 各列怎么测的:
+  req/s, p50/p95/p99, failed  — k6 summary, {name:place_order} (all requests, incl. the fast 503s)
+  201 p95                     — k6 {expected_response:true}: latency of accepted orders only
+  201 / 503                   — server access log, POST /v1/orders (no 500s in any run)
+  trades in load              — trades table count at the last 5 s sample before k6 ended ÷ seconds since start
+  drain                       — seconds from k6 end to the first 5 s sample that shows the final trades count
+  recon                       — GET /v1/admin/reconciliation after the drain
+
+CROSS=1 (orders cross; matching + settlement):
+| run          | req/s | p50     | p95      | p99      | failed (503 BUSY) | 201 p95  | 201s   | trades total | trades/s in load | drain | recon |
+|--------------|-------|---------|----------|----------|-------------------|----------|--------|--------------|------------------|-------|-------|
+| before       | 1,093 | 146 ms  | 414 ms   | 607 ms   | 76.38% (51,764)   | 212 ms   | 16,000 | 6,276        | 603/63 s ≈ 10    | 62 s  | ok    |
+| before (2nd) | 1,155 | 145 ms  | 371 ms   | 535 ms   | 77.60% (55,405)   | 228 ms   | 15,992 | 6,242        | 586/62 s ≈ 9     | 52 s  | ok    |
+| interp only  | 1,283 | 111 ms  | 426 ms   | 675 ms   | 79.05% (62,284)   | 147 ms   | 16,505 | 6,441        | 745/58 s ≈ 13    | 43 s  | ok    |
+| batch only   |   694 |  96 ms  | 1.31 s   | 1.57 s   | 17.51% (7,628)    | 1.29 s   | 35,933 | 13,924       | 7,964/63 s ≈ 126 | 25 s  | ok    |
+| final        | 1,020 |  61 ms  | 771 ms   | 924 ms   | 11.98% (7,581)    | 758 ms   | 55,663 | 21,626       | 15,717/62 s ≈ 253 | 15 s | ok    |
+| final (2nd)  |   939 |  61 ms  | 795 ms   | 1.10 s   | 11.16% (6,627)    | 790 ms   | 52,727 | 20,707       | 14,463/62 s ≈ 233 | 13 s | ok    |
+
+CROSS=0 (nothing crosses; order acceptance only — the settler is idle, so any change here is InterpolateParams):
+| run    | req/s | p50    | p95    | p99    | failed | recon |
+|--------|-------|--------|--------|--------|--------|-------|
+| before | 1,765 | 82 ms  | 300 ms | 463 ms | 0.00%  | ok    |
+| final  | 2,345 | 60 ms  | 245 ms | 384 ms | 0.00%  | ok    |
+
+What the numbers say 数字说明了什么:
+- Under load the old settler did not reach its idle ~120–140 trades/s: it settled only ~10 trades/s while k6
+  ran (it caught up at ~90 trades/s after k6 stopped). Each one-trade transaction waits for row locks and MySQL
+  time behind ~1,100 req/s of holds and BUSY-releases on the same users' rows.
+  负载下旧结算远达不到空闲时的每秒 120–140 笔：k6 运行期间每秒只结算约 10 笔，因为每个单笔事务都要排在
+  同一批用户行上每秒约 1,100 个冻结和 BUSY 解冻后面等锁。
+- Client-side interpolation alone does not help that (≈13/s, BUSY 79%): the wait is per transaction, not per
+  statement. Batching does (≈126/s): one batch pays the lock waits and the commit once for up to 256 events.
+  Both together: ≈233–253/s, ~25× the old rate under load; BUSY 76–78% → 11–12%; 3.4× as many accepted orders
+  (16.0k → 52.7–55.7k) and trades (6.2k → 20.7–21.6k) in the same 60 s; the backlog drains in 13–15 s instead of 52–62 s.
+  只开插值没有用（约 13 笔/秒，BUSY 79%）：等待是按事务算的，不是按语句。批量有用（约 126 笔/秒）：一批最多
+  256 个事件只付一次锁等待和一次提交。两者一起：约 233–253 笔/秒，是负载下旧速度的约 25 倍。
+- The price: accepted orders are slower in the tail. 201 p95 went from 212–228 ms to 758–790 ms, p99 to ~0.9–1.1 s,
+  because every row a batch touches stays locked until its COMMIT, and a full batch takes ~1 s under this load.
+  The median got faster (55 ms vs 71–76 ms) and far fewer requests fail.
+  代价：被接受订单的尾延迟变高。201 的 p95 从 212–228 ms 升到 758–790 ms，因为批次碰过的行要到提交才放锁，
+  这种负载下一个满批大约 1 秒。中位数变快了，失败的请求少得多。
+- MaxBatch trial runs (same final code, CROSS=1, not kept in full): 64 → 52% BUSY, ~140 trades/s in load,
+  p95 (all requests) 442 ms; 256 → 13% BUSY, ~250 trades/s, p95 818 ms. 256 was kept: smaller batches pay the
+  per-batch lock waits more often, settle less, and fail many more orders.
+  批次上限试跑：64 → BUSY 52%、约 140 笔/秒；256 → BUSY 13%、约 250 笔/秒。保留 256。
+- Still not zero BUSY: the final run made 0.39 trades per accepted order, so accepting ~1,000 orders/s needs
+  ~390 trades/s; the settler reaches ~240 in load. What limits it now: ~17 statements per trade at ~85 µs per round trip, plus the
+  lock waits; next steps would be multi-row INSERTs for entries per batch, or settling by account shard.
+  BUSY 仍不为零：最终版每接受一张单产生 0.39 笔成交，每秒接受约 1,000 张单就需要每秒约 390 笔，结算在负载下约 240。现在的限制：每笔约
+  17 条语句 × 约 85 µs 往返，加上锁等待；下一步可以是批内多行 INSERT 分录，或按账户分片结算。
+- Recon was ok after every run (8 of 8).
+
+Raw k6 summaries of the main four runs follow (unedited, setup lines omitted).
+下面是四次主要运行的 k6 原始汇总（未修改，省略了 setup 部分）。
+
+======================================================================================================
+Run c1-before
+======================================================================================================
+  █ THRESHOLDS 
+    http_req_duration{name:place_order}
+    ✗ 'p(95)<200' p(95)=414.01ms
+    http_req_failed{name:place_order}
+    ✗ 'rate<0.01' rate=76.38%
+    http_reqs{name:place_order}
+    ✓ 'count>0' count=67764
+  █ TOTAL RESULTS 
+    checks_total.......: 135528 2186.890379/s
+    checks_succeeded...: 61.80% 83764 out of 135528
+    checks_failed......: 38.19% 51764 out of 135528
+    ✗ status is 201
+      ↳  23% — ✓ 16000 / ✗ 51764
+    ✓ not out of play money (422)
+    HTTP
+    http_req_duration..............: avg=176.33ms min=2.1ms  med=145.77ms p(90)=334.94ms p(95)=413.36ms p(99)=606.92ms max=1.34s
+      { expected_response:true }...: avg=88.41ms  min=2.1ms  med=70.98ms  p(90)=160.64ms p(95)=211.58ms p(99)=334.05ms max=1.23s
+      { name:place_order }.........: avg=177.35ms min=9.88ms med=146.42ms p(90)=335.79ms p(95)=414.01ms p(99)=607.32ms max=1.34s
+    http_req_failed................: 75.94% 51764 out of 68164
+      { name:place_order }.........: 76.38% 51764 out of 67764
+    http_reqs......................: 68164  1099.899621/s
+      { name:place_order }.........: 67764  1093.445189/s
+    EXECUTION
+    iteration_duration.............: avg=177.41ms min=9.91ms med=146.49ms p(90)=335.86ms p(95)=414.09ms p(99)=607.39ms max=1.34s
+    iterations.....................: 67764  1093.445189/s
+    vus............................: 200    min=0              max=200
+    vus_max........................: 200    min=200            max=200
+    NETWORK
+    data_received..................: 22 MB  347 kB/s
+    data_sent......................: 19 MB  298 kB/s
+running (1m02.0s), 000/200 VUs, 67764 complete and 0 interrupted iterations
+After c1-before: GET /v1/admin/reconciliation → {"ok":true,"mismatches":[]}
+orders by status: new=3443 filled=12552 cancelled=5 rejected=51764
+
+======================================================================================================
+Run c1-final
+======================================================================================================
+  █ THRESHOLDS 
+    http_req_duration{name:place_order}
+    ✗ 'p(95)<200' p(95)=770.8ms
+    http_req_failed{name:place_order}
+    ✗ 'rate<0.01' rate=11.98%
+    http_reqs{name:place_order}
+    ✓ 'count>0' count=63244
+  █ TOTAL RESULTS 
+    checks_total.......: 126488 2039.611267/s
+    checks_succeeded...: 94.00% 118907 out of 126488
+    checks_failed......: 5.99%  7581 out of 126488
+    ✗ status is 201
+      ↳  88% — ✓ 55663 / ✗ 7581
+    ✓ not out of play money (422)
+    HTTP
+    http_req_duration..............: avg=189.01ms min=1.46ms med=60.5ms  p(90)=689.73ms p(95)=770.19ms p(99)=923.58ms max=1.87s
+      { expected_response:true }...: avg=180.72ms min=1.46ms med=54.86ms p(90)=681.14ms p(95)=758.03ms p(99)=902.13ms max=1.64s
+      { name:place_order }.........: avg=190.19ms min=4.22ms med=60.9ms  p(90)=690.4ms  p(95)=770.8ms  p(99)=924.11ms max=1.87s
+    http_req_failed................: 11.91% 7581 out of 63644
+      { name:place_order }.........: 11.98% 7581 out of 63244
+    http_reqs......................: 63644  1026.255609/s
+      { name:place_order }.........: 63244  1019.805634/s
+    EXECUTION
+    iteration_duration.............: avg=190.25ms min=4.27ms med=60.95ms p(90)=690.46ms p(95)=770.83ms p(99)=924.16ms max=1.87s
+    iterations.....................: 63244  1019.805634/s
+    vus............................: 4      min=0             max=200
+    vus_max........................: 200    min=200           max=200
+    NETWORK
+    data_received..................: 23 MB  362 kB/s
+    data_sent......................: 17 MB  278 kB/s
+running (1m02.0s), 000/200 VUs, 63244 complete and 0 interrupted iterations
+After c1-final: GET /v1/admin/reconciliation → {"ok":true,"mismatches":[]}
+orders by status: new=12391 filled=43252 cancelled=20 rejected=7581
+
+======================================================================================================
+Run c0-before
+======================================================================================================
+  █ THRESHOLDS 
+    http_req_duration{name:place_order}
+    ✗ 'p(95)<200' p(95)=300.08ms
+    http_req_failed{name:place_order}
+    ✓ 'rate<0.01' rate=0.00%
+    http_reqs{name:place_order}
+    ✓ 'count>0' count=109776
+  █ TOTAL RESULTS 
+    checks_total.......: 219552  3529.863336/s
+    checks_succeeded...: 100.00% 219552 out of 219552
+    checks_failed......: 0.00%   0 out of 219552
+    ✓ status is 201
+    ✓ not out of play money (422)
+    HTTP
+    http_req_duration..............: avg=109.03ms min=2.08ms  med=81.62ms p(90)=223.63ms p(95)=299.66ms p(99)=462.26ms max=1.01s
+      { expected_response:true }...: avg=109.03ms min=2.08ms  med=81.62ms p(90)=223.63ms p(95)=299.66ms p(99)=462.26ms max=1.01s
+      { name:place_order }.........: avg=109.41ms min=10.4ms  med=81.87ms p(90)=224.05ms p(95)=300.08ms p(99)=462.58ms max=1.01s
+    http_req_failed................: 0.00%  0 out of 110176
+      { name:place_order }.........: 0.00%  0 out of 109776
+    http_reqs......................: 110176 1771.362697/s
+      { name:place_order }.........: 109776 1764.931668/s
+    EXECUTION
+    iteration_duration.............: avg=109.46ms min=10.43ms med=81.92ms p(90)=224.09ms p(95)=300.12ms p(99)=462.61ms max=1.01s
+    iterations.....................: 109776 1764.931668/s
+    vus............................: 103    min=0           max=200
+    vus_max........................: 200    min=200         max=200
+    NETWORK
+    data_received..................: 40 MB  638 kB/s
+    data_sent......................: 30 MB  481 kB/s
+running (1m02.2s), 000/200 VUs, 109776 complete and 0 interrupted iterations
+After c0-before: GET /v1/admin/reconciliation → {"ok":true,"mismatches":[]}
+orders by status: new=109776; trades 0
+
+======================================================================================================
+Run c0-final
+======================================================================================================
+  █ THRESHOLDS 
+    http_req_duration{name:place_order}
+    ✗ 'p(95)<200' p(95)=245.16ms
+    http_req_failed{name:place_order}
+    ✓ 'rate<0.01' rate=0.00%
+    http_reqs{name:place_order}
+    ✓ 'count>0' count=145065
+  █ TOTAL RESULTS 
+    checks_total.......: 290130  4690.898974/s
+    checks_succeeded...: 100.00% 290130 out of 290130
+    checks_failed......: 0.00%   0 out of 290130
+    ✓ status is 201
+    ✓ not out of play money (422)
+    HTTP
+    http_req_duration..............: avg=82.53ms min=1.69ms med=59.69ms p(90)=161.99ms p(95)=244.92ms p(99)=383.9ms  max=918.13ms
+      { expected_response:true }...: avg=82.53ms min=1.69ms med=59.69ms p(90)=161.99ms p(95)=244.92ms p(99)=383.9ms  max=918.13ms
+      { name:place_order }.........: avg=82.75ms min=6.87ms med=59.84ms p(90)=162.28ms p(95)=245.16ms p(99)=384.24ms max=918.13ms
+    http_req_failed................: 0.00%  0 out of 145465
+      { name:place_order }.........: 0.00%  0 out of 145065
+    http_reqs......................: 145465 2351.916793/s
+      { name:place_order }.........: 145065 2345.449487/s
+    EXECUTION
+    iteration_duration.............: avg=82.8ms  min=6.9ms  med=59.89ms p(90)=162.34ms p(95)=245.23ms p(99)=384.29ms max=918.18ms
+    iterations.....................: 145065 2345.449487/s
+    vus............................: 200    min=0           max=200
+    vus_max........................: 200    min=200         max=200
+    NETWORK
+    data_received..................: 52 MB  847 kB/s
+    data_sent......................: 40 MB  639 kB/s
+running (1m01.8s), 000/200 VUs, 145065 complete and 0 interrupted iterations
+After c0-final: GET /v1/admin/reconciliation → {"ok":true,"mismatches":[]}
+orders by status: new=145065; trades 0
