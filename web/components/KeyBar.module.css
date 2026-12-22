@@ -24,6 +24,11 @@
 .spacer {
   flex: 1;
 }
+.group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
 .key {
   font-family: ui-monospace, Menlo, monospace;
   background: var(--panel-2);
@@ -37,10 +42,14 @@
   border-radius: 6px;
   padding: 3px 8px;
   width: 200px;
+  min-width: 0; /* may shrink below 200px on a phone 手机上可以比 200px 窄 */
+  flex: 1 1 auto;
 }
 .form {
   display: flex;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 /* a full-width message line under the bar 顶栏下方占满一行的消息 */
 .line {

@@ -573,6 +573,8 @@ Graceful shutdown: stop HTTP → close engine input → drain settler → close 
 - API types come from `lib/api-types.ts`, generated from `docs/openapi.yaml` (§7.3). 接口类型由规范生成。
 - Amounts stay strings; the "Total" in the form is a display-only preview. 金额保持字符串；表单里的合计只做预览。
 - Dark theme, CSS modules, no UI library. Banner always visible. 深色主题，不用 UI 库，提示条一直显示。
+- Panels: order book (cumulative depth bars; a price is a button that fills the form, ask → Buy, bid → Sell, with side and price lifted into the page), place order (inline tick/lot/range checks; an insufficient-balance warning that doesn't block, the server decides), balances, Market Trades (`GET /markets/BTC-USDT/trades`, cached as `MarketTrade[]` under `["marketTrades"]`, green/red by tick, empty state on any error), my open orders, my trades. Results of register/faucet/place/cancel are toasts; first loads show skeletons; one column below 700 px. 面板：订单簿（累计深度条，点价格填单）、下单（行内校验，余额不足只警告）、余额、最新成交、我的挂单、我的成交；操作结果用提示条，首次加载显示骨架屏，700 px 以下一栏。
+- Tests: Vitest for `lib/` helpers (`pnpm test`); Playwright against the real API + MySQL (`pnpm test:e2e`, starts both servers itself). 测试：`lib/` 用 Vitest，浏览器测试用 Playwright 对真实接口跑。
 
 ---
 
@@ -614,6 +616,7 @@ gofmt, vet, `go test -race`, e2e, web lint + build and the image build.
 | `settler` | retry in order, cancel reply once, `SETTLER_STUCK`; batching: queued events form one batch, cap at `MaxBatch`, lone event not batched, failed batch falls back one by one, stuck event blocks the rest — with a fake ledger. Plus one run through the **real engine + MySQL**: replies only after commit, open orders == engine book, recon ok | fake: no · integration: yes |
 | `api` | one happy path per endpoint + each error code + missing Idempotency-Key; **contract test** against openapi.yaml (§7.3); stream hub and handler: changes, slow client, limits, trusted proxies, disconnect, lifetime, write deadline, shutdown | yes |
 | e2e | `scripts/e2e.sh`: register 2 users → faucet → cross orders → check balances → recon ok | yes |
+| web | Vitest: format/validate/depth/tick helpers · Playwright: hold → cancel, form validation, two users crossing (click-to-fill), 375 px layout | browser tests: yes |
 | load | k6 `orders.js`, 200 VUs × 60s | yes |
 
 Ledger/API tests truncate tables between tests and skip with a clear message if MySQL is down. 测试之间清表；MySQL 没起就跳过并说明原因。

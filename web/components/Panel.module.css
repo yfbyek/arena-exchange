@@ -76,3 +76,27 @@
 .table td:first-child {
   text-align: left;
 }
+/* A gap between columns, so right-aligned numbers never touch on narrow screens. 列之间留空，窄屏时数字不会挤在一起。 */
+.table th + th,
+.table td + td {
+  padding-left: 10px;
+}
+/* What a panel says when it has nothing to show (no key yet, no orders, no trades). 面板没有内容时的说明文字。 */
+.empty {
+  color: var(--muted);
+  font-size: 13px;
+  padding: 8px 0;
+}
+/* Horizontal scroll for tables wider than a phone. 比手机屏幕宽的表格横向滚动。 */
+.scroll {
+  overflow-x: auto;
+}
+/* Hidden on screen, still read by screen readers (e.g. a header for the button column). 屏幕上隐藏，读屏软件仍会读出。 */
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

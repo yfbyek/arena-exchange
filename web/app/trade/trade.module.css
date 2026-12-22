@@ -1,20 +1,68 @@
-/* Layout of PRD §5: three columns on top, two below; one column on narrow screens.
-   PRD §5 的布局：上面三栏，下面两栏；窄屏时变成一栏。 */
+/* Layout of /trade (PRD §5), mobile first: one column by default, more columns as the screen widens.
+   Panels are placed by grid-template-areas, so moving one is a one-line change here.
+   /trade 的布局（PRD §5），移动端优先：默认一栏，屏幕变宽再加栏。面板用 grid-template-areas 摆放，挪一个面板只改这里一行。
+
+   phone   (< 700px)    tablet (700–1099px)     desktop (≥ 1100px)
+   book                 book  form              book  form      trades
+   form                 book  balances          book  balances  trades
+   balances             trades trades
+   trades */
 .grid {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "book" "form" "balances" "trades";
   gap: 12px;
   padding: 12px;
 }
+/* Each wrapper is itself a grid, so the panel inside stretches to the full height of its area.
+   每个外层 div 自己也是网格，里面的面板会撑满所在区域的高度。 */
+.book,
+.form,
+.balances,
+.trades {
+  display: grid;
+  min-width: 0; /* let wide tables scroll instead of stretching the column 让宽表格滚动，而不是撑宽这一栏 */
+}
+.book {
+  grid-area: book;
+}
+.form {
+  grid-area: form;
+}
+.balances {
+  grid-area: balances;
+}
+.trades {
+  grid-area: trades;
+}
+
 .bottom {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   padding: 0 12px 12px;
 }
-@media (max-width: 900px) {
-  .grid,
+
+@media (min-width: 700px) {
+  .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto 1fr; /* extra height goes to the balances row 多出的高度给余额那一行 */
+    grid-template-areas:
+      "book form"
+      "book balances"
+      "trades trades";
+  }
+}
+@media (min-width: 900px) {
   .bottom {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1100px) {
+  .grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-areas:
+      "book form trades"
+      "book balances trades";
   }
 }

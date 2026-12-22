@@ -4,6 +4,7 @@ import { formatDecimal } from "@/lib/format";
 import { useBalances } from "@/lib/queries";
 import { errorText } from "./errorText";
 import { Panel, panelStyles as styles } from "./Panel";
+import { Skeleton } from "./Skeleton";
 
 // Display precision from PRD §5: USDT 2 dp, BTC 4 dp (truncated; the API sends the full scale).
 // 显示精度照 PRD §5：USDT 2 位、BTC 4 位（截断；接口给的是完整精度）。
@@ -17,8 +18,8 @@ const DISPLAY_DP = { USDT: 2, BTC: 4 } as const;
 export function Balances({ apiKey }: { apiKey: string | null }) {
   const q = useBalances(apiKey);
   const title = "Balances 余额";
-  if (!apiKey) return <Panel title={title}><p className={styles.muted}>Register to get an API key.</p></Panel>;
-  if (q.isPending) return <Panel title={title}><p className={styles.muted}>Loading…</p></Panel>;
+  if (!apiKey) return <Panel title={title}><p className={styles.empty}>Register to get an API key, then press Faucet.</p></Panel>;
+  if (q.isPending) return <Panel title={title}><Skeleton rows={2} /></Panel>;
   if (q.isError) return <Panel title={title}><p className={styles.error}>{errorText(q.error)}</p></Panel>;
   return (
     <Panel title={title}>
