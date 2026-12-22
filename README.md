@@ -174,6 +174,11 @@ response against it, and the web's TypeScript types are generated from it (`cd w
 page uses (book and trades, TECH-SPEC §7.2). It is limited to 5 streams per TCP peer; `TRUSTED_PROXIES`
 (see `.env.example`) exempts a proxy such as the web container, and `X-Forwarded-For` is never trusted.
 
+**Rate limits.** Token buckets answer spam with 429 `RATE_LIMITED` + `Retry-After` before the handler runs (no hold, no row, no idempotency key used):
+orders (place + cancel) per user, 20/s with bursts of 40; registration per client IP, 5/min (TECH-SPEC §7.4,
+[docs/learn/11](docs/learn/11-rate-limiting.md)). Tune with `ORDER_RATE_PER_SEC`, `ORDER_BURST`,
+`REGISTER_RATE_PER_MIN`, `REGISTER_BURST`; raise them for k6 runs (see `loadtest/orders.js`).
+
 ## Screenshots
 
 ![The /trade page on the real API: order book with depth bars, order form, balances, open orders and trades with fees](docs/screenshots/trade-live.png)

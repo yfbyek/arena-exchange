@@ -63,8 +63,10 @@ func loadContract(t *testing.T) *contract {
 
 // check validates one response against the operation `method tpl` (tpl as written in the spec, e.g.
 // /v1/orders/{id}). IncludeResponseStatus makes an undocumented status an error (kin allows it by default).
+// The headers are checked too: a header the spec marks required (Retry-After on 429) must be there and match.
 // check 按规范里的操作 `method tpl` 校验一个响应。IncludeResponseStatus 让没写进规范的状态码算错误（kin 默认放行）。
-func (k *contract) check(method, tpl string, status int, contentType string, body []byte) {
+// 响应头也校验：规范里标为必需的头（429 的 Retry-After）必须存在且符合格式。
+func (k *contract) check(method, tpl string, status int, header http.Header, body []byte) {
 	k.t.Helper()
 	item := k.doc.Paths.Value(tpl)
 	require.NotNil(k.t, item, "path %s is not in docs/openapi.yaml", tpl)
@@ -79,12 +81,12 @@ func (k *contract) check(method, tpl string, status int, contentType string, bod
 			Route:   &routers.Route{Spec: k.doc, Path: tpl, PathItem: item, Method: method, Operation: op},
 		},
 		Status:  status,
-		Header:  http.Header{"Content-Type": {contentType}},
+		Header:  header,
 		Options: &openapi3filter.Options{IncludeResponseStatus: true, MultiError: true},
 	}
 	input.SetBodyBytes(body)
 	err = openapi3filter.ValidateResponse(context.Background(), input)
-	require.NoError(k.t, err, "%s %s → %d %s\n%s", method, tpl, status, contentType, body)
+	require.NoError(k.t, err, "%s %s → %d %s\n%s", method, tpl, status, header.Get("Content-Type"), body)
 	k.seen[method+" "+tpl] = true
 }
 
@@ -100,7 +102,9 @@ func (k *contract) call(e *env, method, tpl, url, body string, want int, headers
 	}
 	w := ut.PerformRequest(e.h.Engine, method, url, b, headers...)
 	require.Equal(k.t, want, w.Code, "%s %s: %s", method, url, w.Body.String())
-	k.check(method, tpl, w.Code, w.Header().Get("Content-Type"), w.Body.Bytes())
+	header := http.Header{}
+	w.Header().VisitAll(func(name, value []byte) { header.Add(string(name), string(value)) })
+	k.check(method, tpl, w.Code, header, w.Body.Bytes())
 	return w.Body.Bytes()
 }
 
@@ -185,6 +189,9 @@ func TestOpenAPIContract(t *testing.T) {
 	k.call(e, "DELETE", "/v1/orders/{id}", "/v1/orders/abc", "", 400, buyer)
 	k.call(e, "DELETE", "/v1/orders/{id}", "/v1/orders/1", "", 401)
 
+	// ── rate limits (429 RATE_LIMITED with Retry-After) ──
+	k.checkRateLimited(t)
+
 	// ── market ──
 	k.call(e, "GET", "/v1/markets/BTC-USDT/book", "/v1/markets/BTC-USDT/book", "", 200)
 	k.call(e, "GET", "/v1/markets/BTC-USDT/book", "/v1/markets/BTC-USDT/book?depth=0", "", 400)
@@ -229,7 +236,7 @@ func (k *contract) checkStream(e *env) {
 		ev := <-events
 		fmt.Fprintf(&text, "%s: %s\n\n", ev.name, ev.data)
 	}
-	k.check("GET", "/v1/markets/BTC-USDT/stream", res.StatusCode, res.Header.Get("Content-Type"), []byte(text.String()))
+	k.check("GET", "/v1/markets/BTC-USDT/stream", res.StatusCode, res.Header, []byte(text.String()))
 
 	var subs []*subscriber
 	for i := range testHubConfig.MaxClients - 1 { // the open stream already holds one slot 打开的推送已经占了一个名额
@@ -241,6 +248,25 @@ func (k *contract) checkStream(e *env) {
 	for _, s := range subs {
 		e.hub.Unsubscribe(s)
 	}
+}
+
+// checkRateLimited: buckets of one token and a frozen clock, so the second request of each limited
+// route is 429 RATE_LIMITED; the spec requires a Retry-After header, which check verifies.
+// checkRateLimited：桶只有一个令牌、时钟冻结，所以每个限流路由的第二个请求都是 429 RATE_LIMITED；规范要求带 Retry-After 头，check 会核对。
+func (k *contract) checkRateLimited(t *testing.T) {
+	e := newEnv(t, true)
+	kb := key(e.user()) // registered through newEnv's roomy limiter 经 newEnv 的宽松限流器注册
+	frozen := func() time.Time { return time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC) }
+	one := RateLimit{Rate: 1, Burst: 1}
+	e.deps.OrderLimiter, e.deps.RegisterLimiter = NewLimiter(one, frozen), NewIPLimiter(one, frozen)
+	e.h = NewServer(":0", e.deps)
+
+	order := `{"side":"buy","price":"1000.00","qty":"0.0100"}`
+	body := k.call(e, "POST", "/v1/orders", "/v1/orders", order, 201, kb, idem("rl-1"))
+	k.call(e, "POST", "/v1/orders", "/v1/orders", order, 429, kb, idem("rl-2"))
+	k.call(e, "DELETE", "/v1/orders/{id}", "/v1/orders/"+jsonField(t, body, "id"), "", 429, kb) // same bucket 同一个桶
+	k.call(e, "POST", "/v1/auth/register", "/v1/auth/register", `{"email":"rl1@test.io"}`, 201)
+	k.call(e, "POST", "/v1/auth/register", "/v1/auth/register", `{"email":"rl2@test.io"}`, 429)
 }
 
 // checkEngineFailures: an engine whose queue is always full (BUSY) and one that never answers (TIMEOUT).

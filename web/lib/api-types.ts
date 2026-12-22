@@ -79,6 +79,8 @@ export interface paths {
          *     the body differs — and never holds funds twice.
          *     503 BUSY: the engine queue was full; the hold was released and the order stored as `rejected`
          *     under this key, so retry with a NEW key.
+         *     429 RATE_LIMITED: refused before the key was looked at; nothing was stored, so after `Retry-After`
+         *     seconds retry with the SAME key.
          */
         post: operations["placeOrder"];
         delete?: never;
@@ -101,7 +103,7 @@ export interface paths {
          * Cancel an open order; releases the unfilled remainder's hold
          * @description 200 means the money is already back: the server answers only after the hold was released.
          *     Someone else's order gives 404, exactly like a missing one. 504 TIMEOUT: the cancel may still
-         *     complete; check GET /v1/orders.
+         *     complete; check GET /v1/orders. 429 RATE_LIMITED: shares the per-user bucket with placing orders.
          */
         delete: operations["cancelOrder"];
         options?: never;
@@ -394,7 +396,7 @@ export interface components {
             mismatches: string[];
         };
         /** @enum {string} */
-        ErrorCode: "INVALID_REQUEST" | "MISSING_IDEMPOTENCY_KEY" | "INVALID_TICK" | "INVALID_LOT" | "OUT_OF_BOUNDS" | "UNAUTHORIZED" | "ORDER_NOT_FOUND" | "EMAIL_TAKEN" | "FAUCET_ALREADY_CLAIMED" | "ORDER_NOT_OPEN" | "CLIENT_ORDER_ID_TAKEN" | "INSUFFICIENT_FUNDS" | "BUSY" | "TIMEOUT" | "INTERNAL";
+        ErrorCode: "INVALID_REQUEST" | "MISSING_IDEMPOTENCY_KEY" | "INVALID_TICK" | "INVALID_LOT" | "OUT_OF_BOUNDS" | "UNAUTHORIZED" | "ORDER_NOT_FOUND" | "EMAIL_TAKEN" | "FAUCET_ALREADY_CLAIMED" | "ORDER_NOT_OPEN" | "CLIENT_ORDER_ID_TAKEN" | "INSUFFICIENT_FUNDS" | "RATE_LIMITED" | "BUSY" | "TIMEOUT" | "INTERNAL";
         /** @description The one error shape of every endpoint */
         Error: {
             error: {
@@ -617,6 +619,37 @@ export interface components {
                 };
             };
         };
+        /**
+         * @description RATE_LIMITED — too many requests: orders (place + cancel) per user, or registrations per client IP.
+         *     Wait `Retry-After` seconds; the request had no effect.
+         */
+        RateLimited: {
+            headers: {
+                /**
+                 * @description Whole seconds until a request is allowed again (at least 1)
+                 * @example 1
+                 */
+                "Retry-After": number;
+                [name: string]: unknown;
+            };
+            content: {
+                /**
+                 * @example {
+                 *       "error": {
+                 *         "code": "RATE_LIMITED",
+                 *         "message": "too many requests, retry after 1 s",
+                 *         "request_id": "01JFZQ8X3K9V2B7N4M6C5T1RDA"
+                 *       }
+                 *     }
+                 */
+                "application/json": components["schemas"]["Error"] & {
+                    error?: {
+                        /** @enum {unknown} */
+                        code?: "RATE_LIMITED";
+                    };
+                };
+            };
+        };
         /** @description BUSY — the engine queue is full (for the stream, the total or per-IP stream limit); retry later */
         Busy: {
             headers: {
@@ -738,6 +771,7 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             409: components["responses"]["EmailTaken"];
+            429: components["responses"]["RateLimited"];
             500: components["responses"]["Internal"];
         };
     };
@@ -929,6 +963,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             409: components["responses"]["ClientOrderIdTaken"];
             422: components["responses"]["InsufficientFunds"];
+            429: components["responses"]["RateLimited"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Busy"];
         };
@@ -969,6 +1004,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["OrderNotFound"];
             409: components["responses"]["OrderNotOpen"];
+            429: components["responses"]["RateLimited"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Busy"];
             504: components["responses"]["Timeout"];
