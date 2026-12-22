@@ -1,0 +1,12 @@
+/* Small up/down arrow after the price; fixed width so prices stay aligned. 价格后面的小箭头，固定宽度让价格对齐。 */
+.arrow {
+  display: inline-block;
+  width: 1.2em;
+  font-size: 10px;
+  text-align: right;
+}
+.reason {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}

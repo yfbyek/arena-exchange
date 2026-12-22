@@ -29,6 +29,7 @@ const SCALE: Record<Asset, number> = { USDT: 6, BTC: 8 };
 const STORAGE_KEY = "arena.mock.v1";
 const LATENCY_MS = 60; // pretend network delay, so loading states are visible 假装有网络延迟
 const BOT = "mm"; // market-maker user id 做市商的用户 id
+const TAKER = "taker"; // a second bot that sometimes trades, so the Market Trades feed moves 偶尔成交的第二个机器人，让最新成交有变化
 const MID = BigInt("50000000000"); // 50,000 USDT: where the seeded book is centred 初始订单簿的中间价
 const STEP = BigInt("10000000"); // 10 USDT between the bot's levels 做市商每档间隔 10 USDT
 const BOT_LEVELS = 6; // the bot keeps at least this many orders per side 每边至少保留的挂单数
@@ -111,8 +112,8 @@ function load(): State {
 }
 
 function save(s: State): void {
-  // Keep storage small: drop finished bot orders and old trades. 控制大小：删掉做市商已结束的单和太旧的成交。
-  s.orders = s.orders.filter((o) => o.userId !== BOT || isOpen(o));
+  // Keep storage small: drop finished bot orders and old trades. 控制大小：删掉机器人已结束的单和太旧的成交。
+  s.orders = s.orders.filter((o) => (o.userId !== BOT && o.userId !== TAKER) || isOpen(o));
   s.trades = s.trades.slice(-500);
   localStorage.setItem(STORAGE_KEY, JSON.stringify(s, replacer));
 }
@@ -315,14 +316,32 @@ function addBotOrder(s: State, side: Side): void {
 }
 
 /**
- * Called on book reads: at most every BOT_TICK_MS, swap one bot order for a new one and refill each side
- * to BOT_LEVELS, so the book moves and refills after you trade into it.
- * 读订单簿时调用：最多每 BOT_TICK_MS 一次，换掉做市商的一张单，并把每边补到 BOT_LEVELS 张，订单簿会动，被吃掉后也会补上。
+ * The taker bot hits the best opposite price with 1–50 lots through the normal match(), so its fills
+ * follow price-time priority (it may fill YOUR resting order too, like a real market). Whatever doesn't
+ * fill is cancelled; the taker has no balances, so nothing is held or released for it.
+ * taker 机器人用 1–50 手吃掉对手方最优价，走的是正常的 match()，所以成交遵守价格优先、时间优先（也可能吃到你的挂单，
+ * 和真实市场一样）。没成交的部分直接撤掉；taker 没有余额，不涉及冻结和解冻。
+ */
+function takerTrade(s: State): void {
+  const side: Side = Math.random() < 0.5 ? "buy" : "sell";
+  const best = bookSide(s, side === "buy" ? "sell" : "buy")[0];
+  if (!best) return;
+  const o = addOrder(s, TAKER, side, best.price, BigInt(randInt(1, 50)) * LOT);
+  match(s, o);
+  if (isOpen(o)) o.status = "cancelled";
+}
+
+/**
+ * Called on book reads: at most every BOT_TICK_MS, maybe let the taker trade, swap one bot order for a
+ * new one and refill each side to BOT_LEVELS, so the book moves and refills after you trade into it.
+ * 读订单簿时调用：最多每 BOT_TICK_MS 一次，可能让 taker 成交一笔，换掉做市商的一张单，并把每边补到 BOT_LEVELS 张，
+ * 订单簿会动，被吃掉后也会补上。
  */
 function botTick(s: State): void {
   const now = Date.now();
   if (now - s.lastBotTick < BOT_TICK_MS) return;
   s.lastBotTick = now;
+  if (Math.random() < 0.6) takerTrade(s);
   const side: Side = Math.random() < 0.5 ? "buy" : "sell";
   const mine = s.orders.filter((o) => o.userId === BOT && o.side === side && isOpen(o));
   if (mine.length > 0) mine[randInt(0, mine.length - 1)].status = "cancelled";
@@ -407,6 +426,17 @@ function route(s: State, method: string, path: string, q: URLSearchParams, h: He
       return out.map(([p, qty]) => [fmtPrice(p), fmtQty(qty)]);
     };
     return json(200, { bids: levels("buy"), asks: levels("sell") });
+  }
+  if (method === "GET" && path === "/markets/BTC-USDT/trades") {
+    // Public trade feed: every fill, newest first, as {id, price, qty, time}; limit 1..100, default 50.
+    // 公开成交流：所有成交，新的在前，格式 {id, price, qty, time}；limit 1..100，默认 50。
+    const limit = Number(q.get("limit") ?? "50");
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) return fail(s, 400, "INVALID_REQUEST", "limit must be 1..100");
+    const trades = s.trades
+      .slice(-limit)
+      .reverse()
+      .map((t) => ({ id: t.id.toString(), price: fmtPrice(t.price), qty: fmtQty(t.qty), time: t.createdAt }));
+    return json(200, { trades });
   }
 
   // Everything else needs X-API-Key. 其余接口都要 X-API-Key。
