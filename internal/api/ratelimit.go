@@ -43,13 +43,14 @@ var (
 )
 
 // Memory bounds of one Limiter. A bucket unused for limiterIdle is deleted by the janitor, and at most
-// limiterMaxKeys buckets exist at once: when the map is full, the least recently used bucket makes room.
-// 一个 Limiter 的内存上限。闲置 limiterIdle 的桶由清理 goroutine 删除；同时最多 limiterMaxKeys 个桶：满了就把最久没用的桶挪走腾位置。
+// limiterMaxKeys buckets exist at once (what happens when the map is full: see bucketFor).
+// 一个 Limiter 的内存上限。闲置 limiterIdle 的桶由清理 goroutine 删除；同时最多 limiterMaxKeys 个桶（满了怎么办见 bucketFor）。
 const (
 	limiterIdle     = 10 * time.Minute
 	limiterMaxKeys  = 100_000 // ~150 bytes each → ~15 MB at most 每个约 150 字节 → 最多约 15 MB
 	janitorInterval = time.Minute
-	fullLogEvery    = time.Minute // "map full" is logged at most this often 「已满」最多这么久记一次日志
+	fullLogEvery    = time.Minute  // "map full" is logged at most this often 「已满」最多这么久记一次日志
+	overflowKey     = "(overflow)" // the shared bucket's name, for tests and logs 共享桶的名字，测试和日志用
 )
 
 // bucket is one key's state. tokens is a float because refill adds fractions (20/s → 0.02 per ms).
@@ -77,7 +78,13 @@ type Limiter struct {
 	maxKeys int              // at most this many buckets 最多这么多个桶
 	buckets map[string]*list.Element
 	lru     *list.List // of *bucket, most recently used at the front 元素是 *bucket，最近用过的在前
-	logged  time.Time  // when "map full" was last logged 上次记「已满」日志的时间
+	// overflow is ONE bucket shared by every new key while the map is full and nothing can be evicted. It has
+	// the same limit as one client: a flood of new keys gets no more than one client's share, and clients
+	// that already have a bucket are not affected.
+	// overflow 是 map 满了又没有可挪走的桶时，所有新键共用的**一个**桶。限额和一个客户端一样：大量新键加起来也只拿一个客户端的份额，
+	// 已经有桶的客户端不受影响。
+	overflow *bucket
+	logged   time.Time // when "map full" was last logged 上次记「已满」日志的时间
 }
 
 // NewLimiter builds a Limiter. now == nil means time.Now. The idle time is limiterIdle, or longer if the
@@ -96,6 +103,7 @@ func NewLimiter(cfg RateLimit, now func() time.Time) *Limiter {
 	return &Limiter{
 		cfg: cfg, now: now, idle: max(limiterIdle, refill), maxKeys: limiterMaxKeys,
 		buckets: map[string]*list.Element{}, lru: list.New(),
+		overflow: &bucket{key: overflowKey, tokens: float64(cfg.Burst), last: now()},
 	}
 }
 
@@ -109,17 +117,7 @@ func (l *Limiter) Allow(key string) (ok bool, retryAfter time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	var b *bucket
-	if el := l.buckets[key]; el != nil {
-		l.lru.MoveToFront(el) // just used 刚用过
-		b = el.Value.(*bucket)
-	} else {
-		if len(l.buckets) >= l.maxKeys {
-			l.evictOldest(now)
-		}
-		b = &bucket{key: key, tokens: float64(l.cfg.Burst), last: now} // a new key starts with a full bucket 新键从满桶开始
-		l.buckets[key] = l.lru.PushFront(b)
-	}
+	b := l.bucketFor(key, now)
 
 	// Refill for the time since the last call, capped at Burst. 按距上次调用的时间补令牌，最多补到 Burst。
 	elapsed := now.Sub(b.last).Seconds()
@@ -135,21 +133,53 @@ func (l *Limiter) Allow(key string) (ok bool, retryAfter time.Duration) {
 	return false, time.Duration((1 - b.tokens) / l.cfg.Rate * float64(time.Second))
 }
 
-// evictOldest makes room for a new key by dropping the least recently used bucket. We evict instead of
-// refusing new keys (fail closed): refusing would let one source that can make many keys (many user IDs,
-// or a whole IPv6 /64… which RateLimitIP already folds into one key) fill the map and lock out every new
-// honest client. Evicting costs little: the dropped key just gets a fresh full bucket next time, at most
-// one extra burst. The cap keeps memory bounded either way. Logged at most once a minute.
-// evictOldest 删掉最久没用的桶，给新键腾位置。我们选择挪走旧桶而不是拒绝新键（收紧）：拒绝的话，一个能造出很多键的来源
-// （很多用户 ID，或整个 IPv6 /64……RateLimitIP 已经把它并成一个键）就能把 map 填满、把所有新来的正常客户端挡在外面。
-// 挪走的代价很小：被删的键下次拿到一个新的满桶，最多多一次突发额度。上限照样保证内存有界。最多每分钟记一次日志。
-func (l *Limiter) evictOldest(now time.Time) {
-	oldest := l.lru.Back()
-	l.lru.Remove(oldest)
-	delete(l.buckets, oldest.Value.(*bucket).key)
+// bucketFor returns key's bucket, creating it if needed. When the map is full we must not grow it, and
+// both easy answers are wrong:
+//   - refuse every new key (fail closed): one source that can mint keys fills the map and locks out every
+//     new honest client — a global denial of service;
+//   - evict any old bucket: a client could churn keys until its own EMPTY bucket is evicted, then come back
+//     with a full one — a bypass.
+//
+// So we evict only the least recently used bucket, and only if it would be full by now anyway (a new bucket
+// starts full, so deleting it grants nothing). We look at that one bucket only (O(1)); scanning 100,000
+// buckets on every request would be a denial of service of its own. If it isn't full yet, the new key goes
+// to the shared overflow bucket until the janitor or time frees room.
+// bucketFor 返回 key 的桶，没有就新建。map 满了就不能再加，两个简单做法都不对：
+//   - 拒绝所有新键（收紧）：能造键的来源把 map 填满后，所有新来的正常客户端都进不来——全局拒绝服务；
+//   - 随便挪走一个旧桶：客户端可以不停换键，直到自己那个**空**桶被挪走，再回来拿一个满桶——绕过限流。
+//
+// 所以只挪最久没用的那个桶，而且只有它此刻本来就会是满的才挪（新桶从满开始，删掉它不多给任何令牌）。只看这一个桶（O(1)）；
+// 每个请求扫 10 万个桶本身就成了拒绝服务。它还没补满的话，新键就进共享的溢出桶，直到清理或时间腾出空位。
+func (l *Limiter) bucketFor(key string, now time.Time) *bucket {
+	if el := l.buckets[key]; el != nil {
+		l.lru.MoveToFront(el) // just used 刚用过
+		return el.Value.(*bucket)
+	}
+	if len(l.buckets) >= l.maxKeys {
+		oldest := l.lru.Back()
+		if !l.fullBy(oldest.Value.(*bucket), now) {
+			l.logFull(now)
+			return l.overflow
+		}
+		l.lru.Remove(oldest)
+		delete(l.buckets, oldest.Value.(*bucket).key)
+	}
+	b := &bucket{key: key, tokens: float64(l.cfg.Burst), last: now} // a new key starts with a full bucket 新键从满桶开始
+	l.buckets[key] = l.lru.PushFront(b)
+	return b
+}
+
+// fullBy reports whether b would have refilled to Burst by now. fullBy 判断 b 到现在是否已经补满。
+func (l *Limiter) fullBy(b *bucket, now time.Time) bool {
+	return b.tokens+now.Sub(b.last).Seconds()*l.cfg.Rate >= float64(l.cfg.Burst)
+}
+
+// logFull warns that new keys share the overflow bucket, at most once a minute while it lasts.
+// logFull 警告新键正在共用溢出桶，持续期间最多每分钟一次。
+func (l *Limiter) logFull(now time.Time) {
 	if now.Sub(l.logged) >= fullLogEvery {
 		l.logged = now
-		slog.Warn("rate limiter full: evicting least recently used buckets", "max_keys", l.maxKeys)
+		slog.Warn("rate limiter full: new clients share one overflow bucket until idle entries expire", "max_keys", l.maxKeys)
 	}
 }
 

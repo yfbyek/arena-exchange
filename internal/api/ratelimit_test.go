@@ -111,30 +111,56 @@ func TestLimiterEvictsIdleBuckets(t *testing.T) {
 	require.Equal(t, 100*time.Minute, slow.idle)
 }
 
-// A full map evicts the least recently used bucket, so a new client is still served (no fail-closed lockout),
-// and memory stays at the cap. 满了以后挪走最久没用的桶，新客户端照样能用（不会一刀切拒绝），内存保持在上限。
-func TestLimiterFullEvictsLRU(t *testing.T) {
+// A full map never refills an exhausted bucket under key churn: its owner keeps the empty bucket, and the
+// new keys share the overflow bucket (one client's limit). Existing keys keep their own buckets.
+// map 满了以后，不停换键也不会让一个耗尽的桶被挪走重置：它的主人还是那个空桶，新键共用溢出桶（一个客户端的限额）。已有的键保留自己的桶。
+func TestLimiterFullUsesOverflowNotEviction(t *testing.T) {
 	logs := captureLog(t)
 	clock := newFakeClock()
-	l := NewLimiter(RateLimit{Rate: 1, Burst: 5}, clock.now)
-	l.maxKeys = 3
-	for _, k := range []string{"a", "b", "c"} {
-		ok, _ := l.Allow(k)
-		require.True(t, ok)
+	l := NewLimiter(RateLimit{Rate: 1, Burst: 2}, clock.now)
+	l.maxKeys = 2
+	for range 2 {
+		l.Allow("attacker") // empty now 现在空了
 	}
-	l.Allow("a") // a is now the most recent; b is the least recent a 变成最新；b 是最久没用的
+	ok, _ := l.Allow("honest")
+	require.True(t, ok)
 
-	ok, _ := l.Allow("d")
-	require.True(t, ok, "a new client is served even though the map was full 满了新客户端也能用")
-	require.Equal(t, 3, l.size())
-	require.False(t, l.has("b"), "the least recently used bucket made room 最久没用的桶被挪走")
-	require.True(t, l.has("a") && l.has("c") && l.has("d"))
-
-	for _, k := range []string{"e", "f", "g"} { // more evictions within the minute: still one log line 一分钟内多次挪走：仍只记一行
-		l.Allow(k)
+	// Churn: many new keys while the map is full and nothing is full yet. 换键：map 满了，而且还没有桶补满。
+	results := map[bool]int{}
+	for i := range 10 {
+		ok, _ := l.Allow(fmt.Sprintf("churn-%d", i))
+		results[ok]++
 	}
-	require.Equal(t, 3, l.size())
-	require.Equal(t, 1, strings.Count(logs(), "rate limiter full"), "logged at most once a minute 最多每分钟记一次")
+	require.Equal(t, map[bool]int{true: 2, false: 8}, results, "new keys share ONE bucket of burst 2 新键共用一个突发为 2 的桶")
+	require.True(t, l.has("attacker") && l.has("honest"), "nobody was evicted 没有桶被挪走")
+	ok, _ = l.Allow("attacker")
+	require.False(t, ok, "the exhausted bucket was not refilled 耗尽的桶没有被重置")
+	ok, _ = l.Allow("honest")
+	require.True(t, ok, "an existing key still has its own bucket 已有的键还用自己的桶")
+	require.Equal(t, 1, strings.Count(logs(), "rate limiter full"), "logged once a minute, not per request 每分钟最多一次")
+}
+
+// Once the least recently used bucket would be full anyway, it may make room: that grants nothing.
+// 最久没用的桶一旦本来就会补满，就可以挪走腾位置：这不会多给任何令牌。
+func TestLimiterEvictsOnlyRefilledBucket(t *testing.T) {
+	clock := newFakeClock()
+	l := NewLimiter(RateLimit{Rate: 1, Burst: 2}, clock.now)
+	l.maxKeys = 2
+	l.Allow("a")
+	l.Allow("a") // a empty a 空了
+	l.Allow("b") // b has 1 token, more recent than a b 剩 1 个，比 a 更近用过
+
+	clock.advance(time.Second) // a: 1 of 2 tokens, not full a：2 个里补回 1 个，未满
+	ok, _ := l.Allow("c")
+	require.True(t, ok)
+	require.False(t, l.has("c"), "a is not full yet, so c went to overflow a 还没满，所以 c 进了溢出桶")
+
+	clock.advance(time.Second) // a: full again a：又满了
+	ok, _ = l.Allow("c")
+	require.True(t, ok)
+	require.True(t, l.has("c"), "c got a bucket of its own c 有了自己的桶")
+	require.False(t, l.has("a"), "the refilled least recently used bucket made room 补满的最久没用的桶被挪走")
+	require.Equal(t, 2, l.size())
 }
 
 // A flood of keys in the register limiter does not touch the order limiter: separate maps, separate caps.
