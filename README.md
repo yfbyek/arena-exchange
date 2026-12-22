@@ -10,10 +10,10 @@ in-memory single-writer matching engine, a Go HTTP API (Hertz) and a Next.js tra
 is one database transaction whose entries sum to zero, and a reconciliation job proves the books still balance
 after tests, end-to-end runs and load tests.
 
-![Two users trading against the real API: order book, balances, a partly filled sell and the seller's fees](docs/screenshots/trade-live.png)
+![The /trade page on the real API: order book with depth bars, order form, balances, open orders and trades with fees](docs/screenshots/trade-live.png)
 
-*The `/trade` page on the real API: the seller's view after two crossing trades (one full, one partial), with
-the 0.1% fee taken from the USDT received.*
+*The `/trade` page on the real API: a trader who bought into the asks and sold into the bids (four fills at the
+makers' prices, 0.1% fee on the sells) and rests two orders; clicking the 50,200.00 ask filled the form.*
 
 ## Architecture
 
@@ -120,6 +120,8 @@ make up && make migrate && make test   # MySQL on :3307, schema into arena + are
 make run                               # terminal 1: build and run the API on 127.0.0.1:8080
 make web                               # terminal 2: http://localhost:3000/trade (first time: cd web && pnpm install)
 make e2e                               # builds and starts its own server on :18080; needs an empty book (make migrate first)
+cd web && pnpm test                    # web unit tests (Vitest)
+cd web && pnpm test:e2e                # browser tests (Playwright): starts its own API + web; empty book in E2E_DB_DSN (default arena)
 ```
 
 Open `/trade` in a normal and a private window to get two users: register, press Faucet (10,000 USDT + 1 BTC,
@@ -127,6 +129,12 @@ once per UTC day) and cross a buy against a sell. `NEXT_PUBLIC_MOCK=1 make web` 
 in-memory mock without Go or MySQL. Other targets: `make recon` (reconciliation report), `make loadtest`
 (k6 against `make run`; then `make recon`), `make lint`, `make help`. The API is described in
 [docs/openapi.yaml](docs/openapi.yaml) and served at `/v1/docs`.
+
+## Screenshots
+
+[Desktop, real API](docs/screenshots/trade-live.png) (above) · [phone, 390 px wide](docs/screenshots/trade-mobile.png) ·
+[mock mode](docs/screenshots/trade-mock.png). The real-API ones are taken by Playwright:
+`cd web && SCREENSHOTS=1 pnpm test:e2e screenshots` (on a freshly reset database).
 
 ## Project layout
 
@@ -172,6 +180,8 @@ of value:
 - [docs/TECH-SPEC.md](docs/TECH-SPEC.md): how: money model, ledger, locking, engine, failure cases, API.
 - [docs/learn/](docs/learn/): eight learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
   HTTP with Hertz and database/sql, Next.js + React Query, load testing with k6, CI and Docker), each with exercises.
+- [docs/learn/10-frontend-testing-and-ux.md](docs/learn/10-frontend-testing-and-ux.md): Vitest, Playwright against the
+  real API, lifted state, derived data and a responsive grid for the `/trade` page.
 
 The two hardest functions, `ledger.(*Ledger).ReleaseHold` and `engine.(*Book).rest`, were
 written with AI assistance; the owner can explain every line and the design choices behind them.

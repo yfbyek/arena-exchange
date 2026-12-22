@@ -7,6 +7,8 @@ The `/trade` page (Next.js App Router + TanStack Query). Demo — no real funds.
 pnpm install
 pnpm dev            # http://localhost:3000/trade (or `make web` from the repo root)
 pnpm lint && pnpm build
+pnpm test           # Vitest unit tests for lib/ 单元测试
+pnpm test:e2e       # Playwright against the real Go API + MySQL (see playwright.config.ts) 浏览器测试
 ```
 
 - By default (`.env.development`: `NEXT_PUBLIC_MOCK=0`) the page calls the Go API through the `/api` rewrite in
@@ -19,4 +21,4 @@ pnpm lint && pnpm build
   `NEXT_PUBLIC_MOCK=1 pnpm dev` 用 `lib/mock.ts` 的内存 mock 代替接口（不需要 Go 和 MySQL）；这时 `/trade?demo=1` 会重置
   mock 并预置一个用户、一次领水、一张买单和一张卖单。
 
-Walkthrough 讲解: `docs/learn/05-nextjs-react-query.md`.
+Walkthrough 讲解: `docs/learn/05-nextjs-react-query.md`, tests and UX 测试和体验: `docs/learn/10-frontend-testing-and-ux.md`.
