@@ -1,0 +1,126 @@
+# CI: on every push and pull request to main, prove the Go code, the end-to-end flow, the web page and the
+# Docker images still work. Learning notes: docs/learn/07-ci-docker.md.
+# CI：每次推送到 main 或向 main 提 PR 时，证明 Go 代码、端到端流程、网页和 Docker 镜像都还能用。讲解见 docs/learn/07-ci-docker.md。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Read-only token: CI only reads the code. 只读权限：CI 只需要读代码。
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the older, still-running run. 同一分支的新推送会取消还在跑的旧运行。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go (gofmt, vet, test -race, e2e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # A throwaway MySQL 8.0 next to the job, like `make up`. Port 3306 is free on the runner.
+    # 和 job 一起启动的临时 MySQL 8.0，相当于 `make up`。runner 上 3306 没被占用。
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      TEST_DB_DSN: root:root@tcp(127.0.0.1:3306)/arena_test?parseTime=true&loc=UTC
+      DB_DSN: root:root@tcp(127.0.0.1:3306)/arena?parseTime=true&loc=UTC
+    steps:
+      - uses: actions/checkout@v7
+
+      # Go version from go.mod's `go` line; caches the module and build caches keyed on go.sum.
+      # Go 版本取自 go.mod；按 go.sum 缓存模块和编译缓存。
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      # Same as `make migrate`, but with the mysql client inside the service container (the runner
+      # needs no client). arena_test is for `go test`, arena (still empty) for e2e.
+      # 和 `make migrate` 一样，只是用服务容器里的 mysql 客户端（runner 上不用装）。arena_test 给测试用，arena（保持为空）给 e2e 用。
+      - name: Create arena + arena_test and apply the schema
+        run: |
+          for db in arena arena_test; do
+            docker exec -e MYSQL_PWD=root ${{ job.services.mysql.id }} mysql -uroot -e "CREATE DATABASE $db"
+            docker exec -i -e MYSQL_PWD=root ${{ job.services.mysql.id }} mysql -uroot "$db" < migrations/001_init.sql
+            echo "migrated $db"
+          done
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Run gofmt -w on:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      # Tests skip themselves when MySQL is unreachable (internal/testdb). That is friendly locally but
+      # would turn CI green without testing anything, so any skipped test fails the job here.
+      # 连不上 MySQL 时测试会自己跳过（internal/testdb）。本地这样很友好，但在 CI 里会「没测也变绿」，所以这里只要有跳过就失败。
+      - name: go test -race
+        run: |
+          go test ./... -race -count=1 -p 1 -v > test.log 2>&1 && status=0 || status=$?
+          grep -E '^(ok|FAIL|panic)|--- (FAIL|SKIP)' test.log || true
+          if [ "$status" -ne 0 ]; then tail -n 100 test.log; exit "$status"; fi
+          if grep -q -- '--- SKIP' test.log; then echo "some tests were skipped: is MySQL up?"; exit 1; fi
+
+      # Builds the exchange, starts its own server on :18080 against DB_DSN (the empty arena DB),
+      # trades over HTTP, restarts it and checks recon.
+      # 编译交易所，在 :18080 上对 DB_DSN（空的 arena 库）启动自己的服务，通过 HTTP 交易、重启并检查对账。
+      - name: e2e
+        run: ./scripts/e2e.sh
+
+  web:
+    name: Web (lint, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+
+      # pnpm version from web/package.json's "packageManager". pnpm 版本取自 web/package.json 的 packageManager。
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+
+      # Node 24 (LTS), the same as the dev machine and web/Dockerfile; caches the pnpm store by lockfile.
+      # Node 24（LTS），和开发机、web/Dockerfile 一致；按锁文件缓存 pnpm 存储。
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm build
+
+  # `make demo` must keep working: build both images the way compose does (no push, nothing started).
+  # `make demo` 要一直能用：用 compose 的方式构建两个镜像（不推送，也不启动）。
+  docker:
+    name: Docker images (make demo)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: docker compose build
+        run: docker compose -f deploy/docker-compose.yml --profile full build

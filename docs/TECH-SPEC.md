@@ -413,7 +413,7 @@ Graceful shutdown: stop HTTP → close engine input → drain settler → close 
 | Thing | Value |
 |---|---|
 | MySQL | `mysql:8.0` (cached), host **3307**, DBs `arena` + `arena_test` |
-| API | `:8080` · Web `:3000` |
+| API | `127.0.0.1:8080` (`HTTP_ADDR`; loopback only, the container uses `:8080`) · Web `:3000` |
 | Env (`.env.example`) | `DB_DSN`, `TEST_DB_DSN`, `HTTP_ADDR`, `ADMIN_KEY` |
 
 ```makefile
@@ -425,7 +425,14 @@ make test      # go test ./... -race -count=1
 make lint      # gofmt -l + go vet
 make recon     # go run ./cmd/recon — print reconciliation 打印对账结果
 make loadtest  # k6 run loadtest/orders.js
+make demo      # MySQL + API + web in Docker (compose profile `full`) 一条命令跑整套
 ```
+
+`make demo` builds `Dockerfile` (API) and `web/Dockerfile` (Next.js `output: "standalone"`; the `/api` rewrite
+target `http://api:8080` is a build argument because Next bakes rewrites in at build time). On an empty MySQL
+volume, `migrations/` is applied through `/docker-entrypoint-initdb.d`. CI (`.github/workflows/ci.yml`) runs
+gofmt, vet, `go test -race`, e2e, web lint + build and the image build.
+`make demo` 构建 API 和 web 两个镜像（web 的 `/api` 代理目标是构建参数，因为 Next 在构建时写死 rewrites）；空数据卷首次启动时自动建表。CI 跑格式、vet、测试、e2e、前端 lint 和构建、镜像构建。
 
 ---
 

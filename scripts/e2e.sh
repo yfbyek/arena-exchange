@@ -17,7 +17,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PORT=${E2E_PORT:-18080}
 BASE="http://127.0.0.1:$PORT/v1"
 ADMIN_KEY=${ADMIN_KEY:-e2e-admin-key}
-HTTP_ADDR=":$PORT"
+HTTP_ADDR="127.0.0.1:$PORT" # loopback only, like the default 和默认值一样只绑本机
 export ADMIN_KEY HTTP_ADDR # DB_DSN is passed through as is (default: the arena DB) DB_DSN 原样传下去
 
 TMP=$(mktemp -d)

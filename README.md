@@ -1,5 +1,7 @@
 # Arena Exchange
 
+[![CI](https://github.com/yfbyek/arena-exchange/actions/workflows/ci.yml/badge.svg)](https://github.com/yfbyek/arena-exchange/actions/workflows/ci.yml)
+
 > ⚠️ **Demo — no real funds.** Play money only: no real deposits, withdrawals, trading or gambling.
 
 A small crypto exchange (one market, BTC-USDT, limit orders only) built to show a **correct, concurrent money
@@ -104,11 +106,18 @@ What the numbers say:
 
 ## Quick start
 
-Needs Docker, Go 1.26, Node + pnpm (for the page) and k6 (for the load test).
+**One command** (needs only Docker):
+
+```bash
+make demo        # builds and starts MySQL + API + web, waits until healthy → http://localhost:3000/trade
+make demo-down   # stop it (data kept); ports: MYSQL_PORT / API_PORT / WEB_PORT (default 3307 / 8080 / 3000)
+```
+
+**Develop** (needs Docker, Go 1.26, Node + pnpm for the page and k6 for the load test):
 
 ```bash
 make up && make migrate && make test   # MySQL on :3307, schema into arena + arena_test (wipes them), all Go tests with -race
-make run                               # terminal 1: build and run the API on :8080
+make run                               # terminal 1: build and run the API on 127.0.0.1:8080
 make web                               # terminal 2: http://localhost:3000/trade (first time: cd web && pnpm install)
 make e2e                               # builds and starts its own server on :18080; needs an empty book (make migrate first)
 ```
@@ -161,8 +170,8 @@ of value:
 
 - [docs/PRD.md](docs/PRD.md): what is built, for whom, and how each feature is accepted.
 - [docs/TECH-SPEC.md](docs/TECH-SPEC.md): how: money model, ledger, locking, engine, failure cases, API.
-- [docs/learn/](docs/learn/): seven learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
-  HTTP with Hertz and database/sql, Next.js + React Query, load testing with k6), each with exercises.
+- [docs/learn/](docs/learn/): eight learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
+  HTTP with Hertz and database/sql, Next.js + React Query, load testing with k6, CI and Docker), each with exercises.
 
 The two hardest functions, `ledger.(*Ledger).ReleaseHold` and `engine.(*Book).rest`, were
 written with AI assistance; the owner can explain every line and the design choices behind them.

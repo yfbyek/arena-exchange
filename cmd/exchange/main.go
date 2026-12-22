@@ -6,13 +6,15 @@
 // for in-flight requests) → stop the engine → let the settler drain the events already emitted (≤10s)
 // → close the DB.
 //
-// Env: DB_DSN (default the docker-compose `arena` DB on :3307), HTTP_ADDR (default :8080),
-// ADMIN_KEY (default "change-me" with a warning — dev only).
+// Env: DB_DSN (default the docker-compose `arena` DB on :3307), HTTP_ADDR (default 127.0.0.1:8080:
+// loopback only, so a dev run is not reachable from the network; set :8080 to listen on every interface,
+// as the API container does), ADMIN_KEY (default "change-me" with a warning — dev only).
 //
 // exchange 命令在一个进程里跑起整个交易所（技术方案 §1）：MySQL 账本、撮合引擎 goroutine、结算 goroutine 和 Hertz 接口。
 // 启动：读环境变量 → 打开并 ping MySQL → 账本 → 引擎 → 把未完成订单装回订单簿（恢复，§5.4）→ 启动引擎 → 启动结算 → 开放 HTTP。
 // 收到 SIGINT/SIGTERM 时关闭（§8）：停 HTTP（等进行中的请求）→ 停引擎 → 让结算把已发出的事件处理完（最多 10 秒）→ 关数据库。
-// 环境变量：DB_DSN（默认 docker-compose 的 arena 库，端口 3307）、HTTP_ADDR（默认 :8080）、ADMIN_KEY（默认 change-me 并警告，仅限开发）。
+// 环境变量：DB_DSN（默认 docker-compose 的 arena 库，端口 3307）、HTTP_ADDR（默认 127.0.0.1:8080：只听本机回环地址，
+// 开发时局域网连不上；要听所有网卡就设成 :8080，API 容器就是这么设的）、ADMIN_KEY（默认 change-me 并警告，仅限开发）。
 package main
 
 import (
@@ -36,7 +38,7 @@ import (
 // Defaults match .env.example. 默认值和 .env.example 一致。
 const (
 	defaultDSN      = "root:root@tcp(127.0.0.1:3307)/arena?parseTime=true&loc=UTC"
-	defaultAddr     = ":8080"
+	defaultAddr     = "127.0.0.1:8080" // loopback only 只绑本机回环地址
 	defaultAdminKey = "change-me"
 	channelBuffer   = 4096             // engine command and event buffers (TECH-SPEC §8) 引擎命令和事件通道的缓冲
 	settlerDrain    = 10 * time.Second // max wait for the settler at shutdown 关闭时最多等结算多久
