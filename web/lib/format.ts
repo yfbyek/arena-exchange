@@ -20,9 +20,11 @@ export const fmtQty = (s: string) => formatDecimal(s, 4);
 
 /**
  * "12.5" at `scale` decimals → 12500000n; null if it isn't a plain decimal or has too many decimals.
- * 把十进制字符串按 `scale` 位小数转成 BigInt；格式不对或小数位太多返回 null。
+ * Exported for lib/validate.ts and lib/depth.ts, which compare amounts without floats.
+ * 把十进制字符串按 `scale` 位小数转成 BigInt；格式不对或小数位太多返回 null。导出给 lib/validate.ts 和 lib/depth.ts，
+ * 它们比较金额时也不用浮点数。
  */
-function toUnits(s: string, scale: number): bigint | null {
+export function toUnits(s: string, scale: number): bigint | null {
   if (!/^\d+(\.\d+)?$/.test(s)) return null;
   const [int, frac = ""] = s.split(".");
   return frac.length > scale ? null : BigInt(int + frac.padEnd(scale, "0"));
