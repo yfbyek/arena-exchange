@@ -27,7 +27,7 @@ Related: [PRD.md](PRD.md) (what & why) · [SPEC.md](SPEC.md) (full vision) · [G
  │  internal/engine  ── one goroutine owns the book 一个 goroutine 独占订单簿 ──                        │
  │      │ emits Events in order 按顺序发出事件: Trade, Cancelled                                         │
  │      ▼  (one channel 一条通道)                                                                      │
- │  settler goroutine ──► ledger.SettleTrade / ledger.ReleaseHold (tx)                                │
+ │  settler goroutine ──► ledger.SettleBatch (many events, 1 tx) · SettleTrade · ReleaseHold          │
  │                                                                                                   │
  │  internal/ledger  ── all money changes, raw SQL, one DB transaction each 所有资金变动，每次一个事务 ──   │
  └─────────────────────────────────────────────┬─────────────────────────────────────────────────────┘
@@ -196,6 +196,7 @@ Column widened to `VARCHAR(128)` (SPEC had 64; a UUID + prefix + user id can exc
 - `SettleTrade` touches up to 5 account rows. It locks them first with `SELECT … FOR UPDATE` **in ascending account_id order**. If every transaction locks in the same order, no two can wait on each other → no deadlock. 结算最多动 5 行，先按 account_id 从小到大加锁。所有事务按同一顺序加锁，就不会互相等待，不会死锁。
 - `SettleTrade` then locks its two order rows (`SELECT … FROM orders WHERE id IN (?,?) ORDER BY id FOR UPDATE`) and checks the engine's trade against them: sides, users, `BuyLimitPrice` == buy order price, both open, sell price ≤ price ≤ buy price, tick/lot, qty ≤ what is left, maker/taker are the two orders. Any difference → `ErrTradeMismatch`, nothing moves; `held_used` uses the buy price read from MySQL. Lock order is always **accounts first, then orders** (ReleaseHold does the same), so a cancel and a fill of one order can't deadlock. 结算接着锁两张订单，把引擎的成交逐项和库里核对，不一致 → `ErrTradeMismatch`，不动钱；`held_used` 用库里的买单价格。加锁顺序永远是先账户后订单（解冻也一样），撤单和成交不会死锁。
 - If `PlaceOrder`'s transaction still fails with a deadlock (MySQL 1213; InnoDB already rolled it back), the whole transaction is retried **once** (`retryOnDeadlock`). 下单事务如果还是死锁（1213，InnoDB 已回滚），整个事务重试一次。
+- A settlement **batch** (§6.4) keeps the same order across all its events: `lockBatch` first locks every balances row of the batch in ascending account_id, then every order row in ascending id, and only then applies the events. A batch is retried once on 1213 too (`SettleBatch` → `retryOnDeadlock`). 结算**批次**（§6.4）对整批事件保持同样的顺序：`lockBatch` 先按 account_id 从小到大锁住整批的余额行，再按 id 从小到大锁订单行，然后才执行事件。批次遇到 1213 也整体重试一次。
 - Isolation: MySQL default REPEATABLE READ is fine because we lock what we change. 默认隔离级别够用，因为要改的行都锁了。
 
 ### 3.7 Reconciliation 对账
@@ -303,7 +304,7 @@ Also call `ids.EnsureAbove(ledger.MaxID())` first, so new order and trade IDs ar
 Client ──POST /v1/orders (Idempotency-Key)──► API
 API: validate tick/lot/bounds → new order ID
 API ──► ledger.PlaceOrder: [journal · hold · entries · INSERT orders(status=new) · outbox]  COMMIT
-API ──PlaceCmd──► engine ──TradeEvent(s)──► settler ──► ledger.SettleTrade (tx each)
+API ──PlaceCmd──► engine ──TradeEvent(s)──► settler ──► ledger.SettleTrade (1 tx) or SettleBatch (1 tx for many, §6.4)
 API ◄── 201 {order}  (returns after commit + send; doesn't wait for matching 不等撮合结果)
 ```
 
@@ -325,6 +326,57 @@ SettleTrade locks both order rows and refuses a fill for an order that is not op
 
 **Why the single event channel 为什么只用一条事件通道：** if cancel and trades travelled separately, a cancel could release funds before an earlier trade consumed them → stuck or double-spent holds. One ordered channel = the settler sees events exactly in the order the engine produced them.
 如果撤单和成交走两条通道，撤单可能比前面的成交先结算，冻结金额就会算错。一条有序通道保证结算看到的顺序和引擎产生的顺序完全一致。
+
+### 6.4 Settlement in batches (group commit) 批量结算（组提交）
+
+**Problem 问题.** The settler used to commit one MySQL transaction per event. Under the k6 crossing load it settled ~10 trades/s while k6 ran and ~120–140 trades/s once the load stopped; the 4096-event channel filled, the engine blocked, its command channel filled, and 73% of `POST /v1/orders` got 503 `BUSY` (docs/bench-k6.txt, 2026-12-21). Money stayed correct; throughput did not.
+以前结算 goroutine 每个事件提交一个事务。k6 交叉压测运行时每秒只结算约 10 笔，压测停止后约 120–140 笔，事件通道满、引擎阻塞、命令通道满，73% 的下单请求得到 503 `BUSY`。钱是对的，吞吐量不够。
+
+**Design 设计** (`internal/settler/settler.go`, `internal/ledger/batch.go`):
+```
+loop:
+  ev = <-events                                   block until there is work 阻塞等到有事做
+  batch = [ev] + events ALREADY queued, ≤ MaxBatch (256)   non-blocking drain, no timer 不阻塞地取，不用定时器
+  1 event   → SettleTrade / ReleaseHold, own tx (unchanged path 原路径不变)
+  many      → SettleBatch, ONE tx:
+                BEGIN
+                lockBatch: balances rows ↑account_id, then order rows ↑id     (§3.6 global order)
+                for each event, in order: settleTradeTx / releaseHoldTx   (own journal + key each)
+                COMMIT                                                    one log flush for all 整批只刷一次盘
+              → answer every CancelledEvent.Reply, in event order        after COMMIT only 只在提交后
+  batch error → whole tx rolled back, nobody answered → apply the same events one per tx (old path)
+```
+
+| Rule 规则 | How it holds 怎么保证 |
+|---|---|
+| **Order 顺序** | One goroutine, one channel; `drain` appends in channel order and the loop applies the slice in order. No timer: the settler never holds an event back to wait for company, so batching adds no delay and can't reorder. 一个 goroutine、一条通道；按通道顺序追加、按切片顺序执行；不用定时器，不会为了凑批扣住事件。 |
+| **Idempotency 幂等** | Still per event, not per batch: each trade has its own `trade:<id>` journal, each release its own `release:<order_id>`. A duplicate inside the same batch hits the batch's own uncommitted journal row (1062 inside one tx) and is a no-op; `sameAsStored` reads through the tx so it sees that row. Replaying a whole batch after a crash moves nothing twice — and if COMMIT succeeded but its answer was lost (connection dropped), the one-by-one fallback just finds every key used and answers the cancels. 仍按事件：每笔成交、每次解冻各自一条 journal 和键。同一批次里的重复撞上本事务未提交的 journal 行（1062），是空操作；`sameAsStored` 通过 tx 读，看得见那一行。崩溃后重放整批也不会重复动钱；如果 COMMIT 其实成功了但回复丢了（连接断开），退回逐个时会发现每个键都已用过，直接回复撤单。 |
+| **Lock order 加锁顺序** | `lockBatch` locks the union of the batch's rows up front in the §3.6 order and hands the looked-up account ids to the events (`batchLocks`), which then don't query or lock them again. While applying, the batch only re-reads rows it holds and inserts new rows, so it has nothing to wait for halfway: no cycle with `PlaceOrder` (1 balances row), `Faucet` (ascending), API `ReleaseHold` (account → order). `SettleBatch` retries once on 1213. 先按 §3.6 顺序锁住整批要用的行，把查到的账户 id 交给各事件复用，不再查、不再锁；执行时只读自己已持有的行并插入新行，中途没有要等的锁，所以和下单、领水、接口解冻都形成不了环。 |
+| **Error isolation 错误隔离** | All or nothing. A business error in one event (`ErrTradeMismatch`, `ErrOrderNotOpen`, …) or any DB error rolls the whole batch back and returns `batch op i of n: <err>` (still `errors.Is`-able). The settler logs one WARN and applies the same events **one per transaction** with the old `applyWithRetry`: the good events before the bad one commit, the bad one gets exactly today's handling (backoff, never skipped, `SETTLER_STUCK` from attempt 10), the events after it wait behind it. 要么全成要么全不成。任何错误回滚整批；结算记一条 WARN，然后把这些事件逐个、一个事务一个地用原来的 `applyWithRetry` 执行：坏事件前面的提交，坏事件得到和现在完全一样的处理，后面的排队等。 |
+| **Reply after commit 提交后才回复** | Replies are sent only after `SettleBatch` returned nil (= COMMIT succeeded), once each. A failed batch answers nobody; the one-by-one path answers each cancel after its own commit. Tests check a reply never arrives before MySQL shows the order cancelled. 只有 `SettleBatch` 返回 nil（提交成功）后才回复，每个只回一次；失败的批次不回复任何人，逐个路径在各自提交后回复。 |
+
+**Why fallback, not SAVEPOINT 为什么用退回逐个，而不是 SAVEPOINT.** With `SAVEPOINT` per event we could roll back just the bad event and commit the rest — but the rest *after* it must not be applied anyway (never skip, never reorder), and the bad event must be retried with backoff and alerting, which is exactly what the one-by-one path already does. Fallback reuses that proven path and adds no new SQL; its cost (re-running the good prefix one by one) is paid only when something is already wrong, which is rare. SAVEPOINT 能只回滚坏事件、提交其余的——但坏事件**后面**的本来就不能先执行（不跳过、不乱序），坏事件本身要退避重试并报警，这正是逐个路径已有的行为。退回逐个复用了已被测试证明的路径，不加新 SQL；代价（把前面好的再逐个跑一遍）只在已经出问题时才付，很少发生。
+
+**What actually costs time 时间真正花在哪** (measured on the dev machine, docker MySQL, one connection 开发机实测):
+
+| | time 耗时 |
+|---|---|
+| one round trip (`SELECT 1`) 一次往返 | ~85 µs |
+| a statement with `?` args, server-side prepared (driver default) 带参数语句（驱动默认服务端预处理） | ~180 µs (PREPARE + EXECUTE) |
+| same, `InterpolateParams=true` 开启客户端插值 | ~85 µs |
+| COMMIT with `innodb_flush_log_at_trx_commit=1` (fsync) 提交（刷盘） | ~1.2 ms |
+
+A trade was ~26 statements ≈ 4.7 ms + 1.3 ms commit, so on an idle database batching the commit alone removes only ~20%. **Under load the picture is different**: the old settler settled only ~10 trades/s while k6 ran (not its idle ~130), because each one-trade transaction waited for row locks and MySQL time behind ~1,100 req/s of holds and BUSY-releases on the same users' rows. That wait is paid per *transaction*, so batching is what fixes it (k6: interpolation alone ≈ 13 trades/s, batching alone ≈ 126/s). On top of that, (1) `InterpolateParams` in `openDB` — one round trip per statement instead of two, for every query in the process — and (2) `batchLocks` — inside a batch the 4 account lookups and 5 re-locks per trade are answered from memory (~26 → ~17 statements) — bring it to ≈ 233–253 trades/s in load. Full numbers: docs/bench-k6.txt (2026-12-22) and the README.
+一笔成交约 26 条语句 ≈ 4.7 ms，加 1.3 ms 提交，所以在空闲的数据库上只合并提交只省约 20%。**负载下情况不同**：k6 运行时旧结算每秒只结算约 10 笔（不是空闲时的约 130），因为每个单笔事务都要排在同一批用户行上每秒约 1,100 个冻结和 BUSY 解冻后面等锁、等 MySQL。这个等待按**事务**付，所以真正解决它的是批量（k6：只开插值约 13 笔/秒，只批量约 126 笔/秒）。再加上 (1) `openDB` 里的 `InterpolateParams`（整个进程每条语句一次往返而不是两次）和 (2) `batchLocks`（批次里每笔成交的 4 次账户查询和 5 次重复加锁直接从内存回答，约 26 → 17 条语句），负载下达到约 233–253 笔/秒。完整数字见 docs/bench-k6.txt（2026-12-22）和 README。
+
+**MaxBatch = 256, and its cost 批次上限及其代价.** Every row a batch touches stays locked until its COMMIT, so a `PlaceOrder` for one of those users waits for the whole batch: bigger batches mean higher API latency. Smaller is not simply better, though: each batch first acquires its locks one by one behind in-flight `PlaceOrder`s, a roughly fixed wait per batch. Measured under CROSS=1: MaxBatch 64 → 52% BUSY, ~140 trades/s under load; 256 → 13% BUSY, ~250 trades/s (trial runs, 2026-12-22). 256 is the measured better point, not a law. Final runs: accepted-order p95 went from ~220 ms to ~770 ms — the price of the locks. 256 是实测较好的点，不是定律。正式运行里被接受订单的 p95 从约 220 ms 升到约 770 ms，这是锁的代价。
+批次碰过的每一行都要到提交才放锁，这些用户的下单要等整批做完：批次越大，接口延迟越高。但也不是越小越好：每批先要在进行中的下单后面逐个拿锁，这是每批大致固定的等待。CROSS=1 实测：64 → 52% BUSY、负载下约 140 笔/秒；256 → 13% BUSY、约 250 笔/秒（2026-12-22 试跑）。256 是实测较好的点，不是定律。
+
+**Crash 崩溃.** A batch commits all or nothing, so a crash before COMMIT loses the whole batch's settlement (up to 256 trades) instead of one — still money-correct (§9: the orders are still open with their holds and rematch after restart), but more of the trades a user may have seen can disappear. 批次要么全提交要么全不提交，提交前崩溃会丢掉整批（最多 256 笔）的结算而不是一笔——钱仍然是对的（§9：订单仍是挂单且冻结在，重启后重新撮合），只是用户看到过的成交可能消失得更多。
+
+**Why 为什么**
+- **Group commit 组提交：** the classic fix for "one durable commit per tiny write" — Kafka producers batch, databases group-commit their logs. We do it at the application level because only the settler knows which events may share a transaction. 「每个小写入一次持久提交」的经典解法；只有结算 goroutine 知道哪些事件可以共用一个事务，所以在应用层做。
+- **Measure before you believe 先测再信：** the first version (group commit only) gained far less than expected in a trial; timing single statements showed round trips, not fsync, were the cost; and an "interpolation only" control run showed that under load the per-transaction lock wait matters most, which only batching removes. 第一版（只合并提交）试跑收益低于预期；单条语句计时表明成本在往返而不在刷盘；「只开插值」的对照运行又表明负载下最大的是按事务付的锁等待，只有批量能去掉。
 
 ---
 
@@ -379,7 +431,7 @@ Middleware order 中间件顺序: request ID → access log (redacts `X-API-Key`
 
 Channels are buffered (e.g. 4096). If the engine command channel is full, the API returns 503 `BUSY` instead of blocking forever (backpressure). 通道满了就返回 503，而不是无限等待（背压）。
 Because the hold is already committed at that point, the API immediately calls `ReleaseHold` with `Reason: "rejected"` (status → `rejected`). This is safe because a failed non-blocking send means the engine never saw the order. 此时冻结已经提交，所以接口马上以 rejected 原因解冻、订单标为 rejected；非阻塞发送失败说明引擎根本没收到这张单，所以直接解冻是安全的。
-Settlement failure: retry with backoff (operations are idempotent); never skip an event. 结算失败就退避重试，因为操作幂等；绝不跳过事件。
+Settlement failure: retry with backoff (operations are idempotent); never skip an event. A failed batch falls back to one event per transaction first (§6.4). 结算失败就退避重试，因为操作幂等；绝不跳过事件。批次失败先退回一个事件一个事务（§6.4）。
 Graceful shutdown: stop HTTP → close engine input → drain settler → close DB. 优雅关闭顺序。
 
 ---
@@ -435,7 +487,8 @@ make loadtest  # k6 run loadtest/orders.js
 |---|---|---|
 | `pkg/money` | parse/format table tests (`"1.000001"`→`1000001`, `"1.0000001"`→error) | no |
 | `engine` | priority, partial fill, cancel, STP, determinism (same cmds → same trades), property test (book never crossed; filled ≤ qty) over random sequences | no |
-| `ledger` | concurrent holds (50 / 100 → exactly 50), idempotent repeat, settle worked example (§3.3c) exact numbers, release, faucet once/day, **recon clean after 1,000 random trades across 100 accounts** | yes (`arena_test`) |
+| `ledger` | concurrent holds (50 / 100 → exactly 50), idempotent repeat, settle worked example (§3.3c) exact numbers, release, faucet once/day, **recon clean after 1,000 random trades across 100 accounts**; `SettleBatch`: mixed batch in order, duplicates inside/across batches, one bad event rolls back all, batches beside concurrent orders without deadlock | yes (`arena_test`) |
+| `settler` | retry in order, cancel reply once, `SETTLER_STUCK`; batching: queued events form one batch, cap at `MaxBatch`, lone event not batched, failed batch falls back one by one, stuck event blocks the rest — with a fake ledger. Plus one run through the **real engine + MySQL**: replies only after commit, open orders == engine book, recon ok | fake: no · integration: yes |
 | `api` | one happy path per endpoint + each error code + missing Idempotency-Key | yes |
 | e2e | `scripts/e2e.sh`: register 2 users → faucet → cross orders → check balances → recon ok | yes |
 | load | k6 `orders.js`, 200 VUs × 60s | yes |
@@ -455,3 +508,7 @@ Ledger/API tests truncate tables between tests and skip with a clear message if 
 7. **"How do you know the books balance?" 怎么知道账是平的？** — recon's five checks (§3.7), run after every test. 对账的五项检查，每次测试后都跑。
 8. **"How do you avoid deadlocks?" 怎么避免死锁？** — lock rows in ascending account_id (§3.6). 按 account_id 从小到大加锁。
 9. **"Why one process, not microservices?" 为什么不拆微服务？** — §1 Why; show the SPEC diagram as the evolution path. 看第 1 节；SPEC 里的架构图就是以后的演进方向。
+10. **"Your load test showed 73% BUSY. How did you find and fix the bottleneck?" 压测 73% BUSY，你怎么找到并解决瓶颈？** — the trades table grew ~130/s while the event channel stayed full → the single settler. Group commit (§6.4) helped less than expected; timing one statement showed round trips (two per statement with server-side prepare), not fsync, dominated. Fix: batch transactions + `InterpolateParams` + reuse the batch's locked accounts. Proven with k6 before/after and recon ok. 成交表每秒只涨约 130 而事件通道一直是满的 → 单个结算 goroutine。组提交效果低于预期；单条语句计时显示成本在往返而不是刷盘。修复：批量事务 + 客户端插值 + 复用批次已锁的账户；用 k6 前后对比和对账证明。
+11. **"Does batching break ordering or idempotency?" 批量会破坏顺序或幂等吗？** — no: one goroutine applies the drained slice in channel order; every event keeps its own journal key, so a duplicate inside a batch or a replayed batch is a no-op (§6.4 table). 不会：一个 goroutine 按通道顺序执行；每个事件保留自己的 journal 键，批内重复或整批重放都是空操作。
+12. **"One bad trade in a batch of 256 — what happens to the other 255?" 256 个里有一个坏成交，其他 255 个怎么办？** — the batch rolls back, nothing is answered, and the same events are re-applied one per transaction: good ones commit, the bad one is retried and alerts (`SETTLER_STUCK`) as before, later ones wait. Nothing is lost or skipped. 整批回滚、不回复任何人，然后逐个事务重做：好的提交，坏的照旧重试并报警，后面的等着。没有丢失、没有跳过。
+13. **"Why not flush a batch every 10 ms with a timer?" 为什么不用定时器每 10 ms 刷一批？** — a timer adds latency when traffic is low and buys nothing when it is high: under load the channel is already full, so a non-blocking drain gets full batches for free; when idle a lone event goes straight through the old path. 定时器在流量低时白白增加延迟，流量高时也没有好处：负载下通道本来就是满的，不阻塞地取就能拿到满批；空闲时单个事件直接走原路径。
