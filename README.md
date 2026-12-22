@@ -236,12 +236,14 @@ of value:
   the system, the trade-offs, the hardest bugs, and likely interview questions with short answers.
 - [docs/PRD.md](docs/PRD.md): what is built, for whom, and how each feature is accepted.
 - [docs/TECH-SPEC.md](docs/TECH-SPEC.md): how: money model, ledger, locking, engine, failure cases, API.
-- [docs/learn/](docs/learn/): eleven learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
+- [docs/learn/](docs/learn/): twelve learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
   HTTP with Hertz and database/sql, Next.js + React Query, load testing with k6, CI and Docker, batch
-  settlement, SSE and OpenAPI contracts, front-end testing and UX), each with exercises.
+  settlement, SSE and OpenAPI contracts, front-end testing and UX, rate limiting), each with exercises.
 - [docs/learn/08-batch-settlement.md](docs/learn/08-batch-settlement.md): how settlement went from ~10 to ~250 trades/s under load — group commit, round trips, draining a channel, the latency price.
 - [docs/learn/10-frontend-testing-and-ux.md](docs/learn/10-frontend-testing-and-ux.md): Vitest, Playwright against the
   real API, lifted state, derived data and a responsive grid for the `/trade` page.
+- [docs/learn/11-rate-limiting.md](docs/learn/11-rate-limiting.md): token buckets, why limit before idempotency, and
+  how a bounded limiter is attacked (and hardened) when its table fills up.
 
 The two hardest functions, `ledger.(*Ledger).ReleaseHold` and `engine.(*Book).rest`, were
 written with AI assistance; the owner can explain every line and the design choices behind them.
