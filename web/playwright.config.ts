@@ -36,7 +36,12 @@ export default defineConfig({
       name: "api",
       command: "cd .. && go build -o bin/exchange ./cmd/exchange && exec ./bin/exchange 2> bin/e2e-api.log",
       url: `http://127.0.0.1:${API_PORT}/v1/docs`,
-      env: { DB_DSN, HTTP_ADDR: `127.0.0.1:${API_PORT}`, ADMIN_KEY: "e2e-admin-key" },
+      // Every browser request reaches the API through the Next server below, from 127.0.0.1: that server is
+      // the proxy, so it is trusted exactly like the web container in compose (TECH-SPEC §7.2, §7.4). Without
+      // it, all tests would share one client IP: 5 registrations per minute and 5 streams in total.
+      // 所有浏览器请求都经下面的 Next 服务从 127.0.0.1 到达接口：它就是代理，所以和 compose 里的 web 容器一样受信任
+      // （技术方案 §7.2、§7.4）。不设的话，所有测试共用一个客户端 IP：每分钟只能注册 5 次、推送一共 5 条。
+      env: { DB_DSN, HTTP_ADDR: `127.0.0.1:${API_PORT}`, ADMIN_KEY: "e2e-admin-key", TRUSTED_PROXIES: "127.0.0.1,::1" },
       reuseExistingServer: false, // always our own fresh process; a busy port fails fast 总是自己启动；端口被占就直接失败
       timeout: 180_000,
     },
