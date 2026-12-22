@@ -32,7 +32,28 @@ type holdReleasedPayload struct {
 // 金额：买单 → Quote(限价, 剩余数量) USDT（按限价，因为每手就是按限价冻结的）；卖单 → 剩余数量 BTC。
 // 冻结 −金额 / 可用 +金额，状态改成 cancelled（或 rejected），held_remaining 置 0。
 // 错误：不是该用户的订单 → ErrOrderNotFound；已成交/已撤/已拒 → ErrOrderNotOpen。
+//
+// ReleaseHold is one transaction around releaseHoldTx; SettleBatch (batch.go) runs the same body
+// for many events in one transaction.
+// ReleaseHold 是包着 releaseHoldTx 的一个事务；SettleBatch（batch.go）在一个事务里为很多事件跑同一段代码。
 func (l *Ledger) ReleaseHold(ctx context.Context, r Release) error {
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // any error below undoes the journal too 下面任何错误都会连 journal 一起撤销
+	if err := l.releaseHoldTx(ctx, tx, r, nil); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// releaseHoldTx is the body of ReleaseHold inside a transaction the caller owns (the caller commits
+// or rolls back). A repeat of release:<order_id> — even one earlier in the same batch — returns nil.
+// held is nil for a single release, or the batch's already locked accounts (see batchLocks).
+// releaseHoldTx 是 ReleaseHold 的主体，跑在调用方的事务里（由调用方提交或回滚）。
+// release:<订单号> 重复（哪怕是同一批次里前面刚做过的）返回 nil。单个解冻时 held 为 nil，批次里是已锁住的账户（见 batchLocks）。
+func (l *Ledger) releaseHoldTx(ctx context.Context, tx *sql.Tx, r Release, held *batchLocks) error {
 	asset, amount, err := holdFor(r.Side, r.LimitPrice, r.RemainingQty)
 	if err != nil {
 		return err
@@ -41,12 +62,6 @@ func (l *Ledger) ReleaseHold(ctx context.Context, r Release) error {
 	if r.Reason == "rejected" {
 		newStatus = StatusRejected // engine never saw the order 引擎根本没收到这张单
 	}
-
-	tx, err := l.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback() // any error below undoes the journal too 下面任何错误都会连 journal 一起撤销
 
 	// 1. Journal; already released → nil. 1. journal；已解冻过 → 返回 nil。
 	jid, dup, err := insertJournal(ctx, tx, "release", "order", strconv.FormatInt(r.OrderID, 10),
@@ -58,11 +73,11 @@ func (l *Ledger) ReleaseHold(ctx context.Context, r Release) error {
 	// Lock the account FIRST, then the order — the same order SettleTrade uses (accounts, then orders),
 	// so a release and a settlement of the same order can never deadlock.
 	// 先锁账户再锁订单，和 SettleTrade 的顺序（先账户后订单）一致，同一张单的解冻和结算不会死锁。
-	acct, err := l.accountID(ctx, tx, r.UserID, asset)
+	acct, err := held.accountID(ctx, l, tx, r.UserID, asset)
 	if err != nil {
 		return err
 	}
-	if err := lockAccounts(ctx, tx, acct); err != nil {
+	if err := held.lockAccounts(ctx, tx, acct); err != nil {
 		return err
 	}
 	var owner, heldRemaining int64
@@ -108,5 +123,5 @@ func (l *Ledger) ReleaseHold(ctx context.Context, r Release) error {
 	}); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }

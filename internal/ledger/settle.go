@@ -49,7 +49,31 @@ type tradeSettledPayload struct {
 // 资金见上（技术方案 §3.3c），heldUsed 用库里买单的价格算：买方冻结 −heldUsed、可用 +退款；卖方 USDT 可用 +(成交额−手续费)；
 // 手续费账户 +手续费；卖方 BTC 冻结 −qty；买方 BTC 可用 +qty。USDT 合计 0，BTC 合计 0。
 // 金额为 0 的行（买方是 maker 时退款为 0）由 move 跳过。
+//
+// SettleTrade is one transaction around settleTradeTx; SettleBatch (batch.go) runs many
+// settleTradeTx/releaseHoldTx calls in one transaction. Both paths share the same body.
+// SettleTrade 是包着 settleTradeTx 的一个事务；SettleBatch（batch.go）在一个事务里跑很多次
+// settleTradeTx/releaseHoldTx。两条路径共用同一段代码。
 func (l *Ledger) SettleTrade(ctx context.Context, t Trade) error {
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // a mismatch returns early: journal and everything else roll back 核对失败提前返回，journal 一起回滚
+	if err := l.settleTradeTx(ctx, tx, t, nil); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// settleTradeTx is the body of SettleTrade inside a transaction the caller owns (the caller
+// commits or rolls back). It writes nothing outside tx, so a batch can run many of them in a row.
+// held is nil for a single trade; inside a batch it carries the accounts lockBatch already looked up
+// and locked, so they are not asked for again (see batchLocks).
+// settleTradeTx 是 SettleTrade 的主体，跑在调用方的事务里（由调用方提交或回滚）。
+// 它只通过 tx 写库，所以一个批次可以连续跑很多次。单笔成交时 held 为 nil；在批次里它带着 lockBatch
+// 已经查好并锁住的账户，不用再查一遍（见 batchLocks）。
+func (l *Ledger) settleTradeTx(ctx context.Context, tx *sql.Tx, t Trade, held *batchLocks) error {
 	// Checks that need no database: positive, whole ticks and whole lots. A value off the grid
 	// would make Quote round silently. 不需要查库的检查：为正、整档、整手。不在格子上的值会让 Quote 悄悄取整。
 	if t.Qty <= 0 || t.Qty%money.Lot != 0 || t.Price <= 0 || t.Price%money.Tick != 0 {
@@ -57,43 +81,40 @@ func (l *Ledger) SettleTrade(ctx context.Context, t Trade) error {
 			t.ID, t.Price, t.Qty, ErrTradeMismatch)
 	}
 
-	tx, err := l.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback() // a mismatch returns early: journal and everything else roll back 核对失败提前返回，journal 一起回滚
-
 	// 1. Journal. Already settled → nil, but only if it really is the same trade (sameAsStored).
+	// The check reads through tx: inside a batch the first copy may be this transaction's own,
+	// not yet committed row, which only tx can see.
 	// 1. journal。已结算过 → 返回 nil，但前提是确实是同一笔成交（sameAsStored）。
+	// 通过 tx 读：在批次里，第一份可能是本事务自己还没提交的行，只有 tx 看得见。
 	jid, dup, err := insertJournal(ctx, tx, "trade", "trade", strconv.FormatInt(t.ID, 10),
 		fmt.Sprintf("trade:%d", t.ID))
 	if err != nil {
 		return err
 	}
 	if dup {
-		_ = tx.Rollback() // release the connection before reading on the pool 先释放连接再在连接池上读
-		return l.sameAsStored(ctx, t)
+		return sameAsStored(ctx, tx, t)
 	}
 
-	// Lock the up-to-5 rows we will change, ascending account_id (TECH-SPEC §3.6).
-	// 按 account_id 从小到大锁住最多 5 行（技术方案 §3.6）。
-	buyerUSDT, err := l.accountID(ctx, tx, t.BuyerUserID, assetUSDT)
+	// Lock the up-to-5 rows we will change, ascending account_id (TECH-SPEC §3.6). In a batch they
+	// are already known and locked (held), so these calls answer from memory.
+	// 按 account_id 从小到大锁住最多 5 行（技术方案 §3.6）。在批次里它们已经查好并锁住（held），这些调用直接从内存返回。
+	buyerUSDT, err := held.accountID(ctx, l, tx, t.BuyerUserID, assetUSDT)
 	if err != nil {
 		return err
 	}
-	buyerBTC, err := l.accountID(ctx, tx, t.BuyerUserID, assetBTC)
+	buyerBTC, err := held.accountID(ctx, l, tx, t.BuyerUserID, assetBTC)
 	if err != nil {
 		return err
 	}
-	sellerUSDT, err := l.accountID(ctx, tx, t.SellerUserID, assetUSDT)
+	sellerUSDT, err := held.accountID(ctx, l, tx, t.SellerUserID, assetUSDT)
 	if err != nil {
 		return err
 	}
-	sellerBTC, err := l.accountID(ctx, tx, t.SellerUserID, assetBTC)
+	sellerBTC, err := held.accountID(ctx, l, tx, t.SellerUserID, assetBTC)
 	if err != nil {
 		return err
 	}
-	if err := lockAccounts(ctx, tx, buyerUSDT, buyerBTC, sellerUSDT, sellerBTC, AccountFeeUSDT); err != nil {
+	if err := held.lockAccounts(ctx, tx, buyerUSDT, buyerBTC, sellerUSDT, sellerBTC, AccountFeeUSDT); err != nil {
 		return err
 	}
 
@@ -155,7 +176,7 @@ func (l *Ledger) SettleTrade(ctx context.Context, t Trade) error {
 	}); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // sameAsStored is the replay check for trade:<id>. A settler retry sends exactly the same trade, so
@@ -163,9 +184,9 @@ func (l *Ledger) SettleTrade(ctx context.Context, t Trade) error {
 // id for two fills: answering nil would silently drop the second one, so it is ErrTradeMismatch.
 // sameAsStored 是 trade:<id> 的重放检查。结算 goroutine 重试时发的是完全相同的成交，返回 nil。
 // 如果库里那行 trades 的订单、数量或价格不同，说明引擎给两笔成交用了同一个 id：返回 nil 会悄悄丢掉第二笔，所以返回 ErrTradeMismatch。
-func (l *Ledger) sameAsStored(ctx context.Context, t Trade) error {
+func sameAsStored(ctx context.Context, q querier, t Trade) error {
 	var buyID, sellID, qty, price int64
-	if err := l.db.QueryRowContext(ctx,
+	if err := q.QueryRowContext(ctx,
 		`SELECT buy_order_id, sell_order_id, qty, price FROM trades WHERE id = ?`, t.ID).
 		Scan(&buyID, &sellID, &qty, &price); err != nil {
 		// The journal and the trades row commit together, so a missing row is a bug.
