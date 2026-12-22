@@ -111,6 +111,12 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
 
       - run: pnpm install --frozen-lockfile
+      # lib/api-types.ts is generated from docs/openapi.yaml; fail if someone changed the spec without
+      # regenerating (or edited the generated file by hand). lib/api-types.ts 由 openapi.yaml 生成；改了规范没重新生成（或手改了生成文件）就失败。
+      - name: generated API types are up to date
+        run: |
+          pnpm gen:api
+          git diff --exit-code lib/api-types.ts || { echo "Run: cd web && pnpm gen:api"; exit 1; }
       - run: pnpm lint
       - run: pnpm build
 

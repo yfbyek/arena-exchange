@@ -6,6 +6,7 @@ import type {
   Book,
   FaucetResult,
   Id,
+  MarketTradesResult,
   Order,
   PlaceOrderInput,
   RegisterResult,
@@ -122,6 +123,8 @@ export const api = {
   faucet: () => apiFetch<FaucetResult>("/faucet", { method: "POST" }),
   balances: () => apiFetch<Balance[]>("/balances"),
   book: (depth = 10) => apiFetch<Book>(`/markets/BTC-USDT/book?depth=${depth}`),
+  /** Public trades of the market, newest first: `{trades:[…]}` (limit 1..100). 市场公开成交，最新在前。 */
+  marketTrades: (limit = 50) => apiFetch<MarketTradesResult>(`/markets/BTC-USDT/trades?limit=${limit}`),
   openOrders: () => apiFetch<Order[]>("/orders?status=open"),
   myTrades: (limit = 50) => apiFetch<Trade[]>(`/trades/mine?limit=${limit}`),
   placeOrder: (input: PlaceOrderInput, idempotencyKey: string) =>
