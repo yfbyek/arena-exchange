@@ -2,8 +2,9 @@
 // engine goroutine, the settler goroutine and the Hertz HTTP API.
 //
 // Startup: env → open + ping MySQL → ledger → engine → load open orders into the book (recovery,
-// §5.4) → start engine → start settler → serve HTTP. Shutdown on SIGINT/SIGTERM (§8): stop HTTP (wait
-// for in-flight requests) → stop the engine → let the settler drain the events already emitted (≤10s)
+// §5.4) → start engine → start settler → start the market-stream hub → serve HTTP. Shutdown on
+// SIGINT/SIGTERM (§8): stop HTTP (the hub is stopped first, which closes open streams; then wait for
+// in-flight requests) → stop the engine → let the settler drain the events already emitted (≤10s)
 // → close the DB.
 //
 // Env: DB_DSN (default the docker-compose `arena` DB on :3307), HTTP_ADDR (default 127.0.0.1:8080:
@@ -11,8 +12,8 @@
 // as the API container does), ADMIN_KEY (default "change-me" with a warning — dev only).
 //
 // exchange 命令在一个进程里跑起整个交易所（技术方案 §1）：MySQL 账本、撮合引擎 goroutine、结算 goroutine 和 Hertz 接口。
-// 启动：读环境变量 → 打开并 ping MySQL → 账本 → 引擎 → 把未完成订单装回订单簿（恢复，§5.4）→ 启动引擎 → 启动结算 → 开放 HTTP。
-// 收到 SIGINT/SIGTERM 时关闭（§8）：停 HTTP（等进行中的请求）→ 停引擎 → 让结算把已发出的事件处理完（最多 10 秒）→ 关数据库。
+// 启动：读环境变量 → 打开并 ping MySQL → 账本 → 引擎 → 把未完成订单装回订单簿（恢复，§5.4）→ 启动引擎 → 启动结算 → 启动行情推送 hub → 开放 HTTP。
+// 收到 SIGINT/SIGTERM 时关闭（§8）：停 HTTP（先停 hub，关掉打开的推送；再等进行中的请求）→ 停引擎 → 让结算把已发出的事件处理完（最多 10 秒）→ 关数据库。
 // 环境变量：DB_DSN（默认 docker-compose 的 arena 库，端口 3307）、HTTP_ADDR（默认 127.0.0.1:8080：只听本机回环地址，
 // 开发时局域网连不上；要听所有网卡就设成 :8080，API 容器就是这么设的）、ADMIN_KEY（默认 change-me 并警告，仅限开发）。
 package main
@@ -109,7 +110,20 @@ func run() int {
 	settlerDone := make(chan struct{})
 	go func() { defer close(settlerDone); settler.Run(settlerCtx, eng.Events(), l, settler.DefaultBackoff) }()
 
-	h := api.NewServer(addr, api.Deps{DB: db, Ledger: l, Engine: eng, AdminKey: adminKey, Now: time.Now})
+	// Market stream hub (TECH-SPEC §7.2): one goroutine polls the engine and MySQL and fans out changes
+	// to every SSE client. Started before HTTP so the first state is usually ready for the first client.
+	// 行情推送 hub（技术方案 §7.2）：一个 goroutine 轮询引擎和 MySQL，把变化分发给所有 SSE 客户端。在 HTTP 之前启动，第一个客户端来时通常已有状态。
+	hub := api.NewHub(eng, l, api.DefaultHubConfig)
+	hubCtx, stopHub := context.WithCancel(context.Background())
+	defer stopHub()
+	hubDone := make(chan struct{})
+	go func() { defer close(hubDone); hub.Run(hubCtx) }()
+
+	h := api.NewServer(addr, api.Deps{DB: db, Ledger: l, Engine: eng, AdminKey: adminKey, Hub: hub, Now: time.Now})
+	// A stream never ends by itself, and Hertz's graceful shutdown waits (up to 5 s) for running
+	// handlers. So shutdown stops the hub at once; the hub closes every stream and their handlers return.
+	// 推送自己永远不会结束，而 Hertz 优雅关闭会等进行中的处理函数（最多 5 秒）。所以关闭时立刻停 hub；hub 关掉所有推送，它们的处理函数随之返回。
+	h.OnShutdown = append(h.OnShutdown, func(context.Context) { stopHub(); <-hubDone })
 	// Our own signal waiter instead of Hertz's default, so a failed listen (port in use) becomes exit
 	// code 1 instead of a silent return.
 	// 用自己的信号等待函数代替 Hertz 默认的，这样监听失败（端口被占）会以退出码 1 结束，而不是悄悄返回。

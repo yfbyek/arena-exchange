@@ -440,17 +440,68 @@ func (a *handlers) book(ctx context.Context, c *app.RequestContext) {
 		writeErr(c, err)
 		return
 	}
+	c.JSON(http.StatusOK, toBookResp(view))
+}
+
+// toBookResp formats a BookView as the Book schema. The market stream (hub.go) uses it too, so a
+// `book` event carries exactly the same JSON as GET /book.
+// toBookResp 把 BookView 格式化成 Book 结构。行情推送（hub.go）也用它，所以 `book` 事件和 GET /book 的 JSON 完全一样。
+func toBookResp(view engine.BookView) bookResp {
 	levels := func(ls []engine.LevelView) [][2]string {
-		out := make([][2]string, 0, len(ls))
+		out := make([][2]string, 0, len(ls)) // non-nil, so an empty side is [] not null 非 nil，空的一边输出 []
 		for _, l := range ls {
 			out = append(out, [2]string{money.FormatPrice(l.Price), money.FormatQty(l.Qty)})
 		}
 		return out
 	}
-	c.JSON(http.StatusOK, bookResp{Bids: levels(view.Bids), Asks: levels(view.Asks)})
+	return bookResp{Bids: levels(view.Bids), Asks: levels(view.Asks)}
 }
 
-// ── GET /v1/admin/reconciliation, GET /docs ─────────────────────────────────
+// ── GET /v1/markets/BTC-USDT/trades ─────────────────────────────────────────
+
+// marketTradeJSON is the MarketTrade schema: a public trade, no users, no fee. "time" is RFC 3339 UTC.
+// marketTradeJSON 是 MarketTrade 结构：公开成交，没有用户和手续费。time 是 RFC 3339 UTC。
+type marketTradeJSON struct {
+	ID    string `json:"id"`
+	Price string `json:"price"`
+	Qty   string `json:"qty"`
+	Time  string `json:"time"`
+}
+
+// marketTradesResp wraps the list in an object ({"trades":[…]}), the same body as the stream's
+// `trades` event. marketTradesResp 把列表包在对象里，和推送的 `trades` 事件内容一样。
+type marketTradesResp struct {
+	Trades []marketTradeJSON `json:"trades"`
+}
+
+// toMarketTrades formats ledger rows in the order given. toMarketTrades 按给定顺序格式化账本里的成交。
+func toMarketTrades(ts []ledger.MarketTrade) []marketTradeJSON {
+	out := make([]marketTradeJSON, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, marketTradeJSON{
+			ID: strconv.FormatInt(t.ID, 10), Price: money.FormatPrice(t.Price), Qty: money.FormatQty(t.Qty),
+			Time: t.CreatedAt.UTC().Format(time.RFC3339Nano),
+		})
+	}
+	return out
+}
+
+// marketTrades: the pair's latest settled trades, public, newest first, ?limit=1..100 (default 50).
+// marketTrades：该交易对最近的已结算成交，公开接口，最新的在前，?limit=1..100（默认 50）。
+func (a *handlers) marketTrades(ctx context.Context, c *app.RequestContext) {
+	limit, ok := queryInt(c, "limit", 50, 1, 100)
+	if !ok {
+		return
+	}
+	ts, err := a.Ledger.RecentTrades(ctx, limit)
+	if err != nil {
+		writeErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, marketTradesResp{Trades: toMarketTrades(ts)})
+}
+
+// ── GET /v1/admin/reconciliation, docs ──────────────────────────────────────
 
 // recon runs the three ledger checks (TECH-SPEC §3.7): {"ok":true,"mismatches":[]}.
 // recon 执行账本的三项检查（技术方案 §3.7）。
@@ -467,7 +518,14 @@ func (a *handlers) recon(ctx context.Context, c *app.RequestContext) {
 	c.JSON(http.StatusOK, reconResp{OK: rep.OK, Mismatches: mismatches})
 }
 
-// docs serves the hand-written docs/openapi.yaml, embedded at build time. docs 返回编译时嵌入的 openapi.yaml。
-func (a *handlers) docs(ctx context.Context, c *app.RequestContext) {
+// spec serves the hand-written docs/openapi.yaml, embedded at build time (GET /openapi.yaml and
+// /v1/docs; the compose healthcheck and scripts/e2e.sh poll /v1/docs). spec 返回编译时嵌入的 openapi.yaml。
+func (a *handlers) spec(ctx context.Context, c *app.RequestContext) {
 	c.Data(http.StatusOK, "application/yaml; charset=utf-8", docs.OpenAPI)
+}
+
+// docsPage serves the interactive docs (docs/openapi.html: Scalar renders /openapi.yaml in the browser).
+// docsPage 返回交互式文档页（docs/openapi.html：Scalar 在浏览器里渲染 /openapi.yaml）。
+func (a *handlers) docsPage(ctx context.Context, c *app.RequestContext) {
+	c.Data(http.StatusOK, "text/html; charset=utf-8", docs.Page)
 }
