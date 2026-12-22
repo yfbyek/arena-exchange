@@ -109,7 +109,7 @@ Asks (sell, ▲) are on top, bids (buy, ▼) below — the standard exchange lay
 
 ## 6. Out of scope (README "Next steps") 不做的（写进 README「下一步」）
 
-Kafka + outbox relay · WebSocket push · Redis · ClickHouse · games · risk service · admin UI · Kubernetes · CI · real market data · i18n · charts · passwords/sessions · market/IOC/post-only orders · more pairs · WAL.
+Kafka + outbox relay · WebSocket push · Redis · ClickHouse · games · risk service · admin UI · Kubernetes · real market data · i18n · charts · passwords/sessions · market/IOC/post-only orders · more pairs · WAL.
 **Why 为什么：** 2 days. A small system you fully understand beats a big one you can't explain. 两天时间。一个你完全懂的小系统，胜过一个讲不清的大系统。
 
 ---

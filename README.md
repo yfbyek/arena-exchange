@@ -162,7 +162,7 @@ of value:
   them is additive, with no change to money code.
 - **WebSocket push** instead of polling every second.
 - **Sharded engine:** one engine goroutine per market once there is more than one pair.
-- From the PRD's out-of-scope list: Redis, ClickHouse, games, a risk service, admin UI, Kubernetes, CI, real
+- From the PRD's out-of-scope list: Redis, ClickHouse, games, a risk service, admin UI, Kubernetes, real
   market data, i18n, charts, passwords/sessions, market/IOC/post-only orders, more pairs; also a migration tool
   (golang-migrate).
 
