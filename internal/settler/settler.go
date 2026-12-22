@@ -27,9 +27,10 @@ type Ledger interface {
 
 // MaxBatch is the most events settled in one transaction. Bigger batches share one commit among
 // more events, but every row a batch touches stays locked until its commit, so a PlaceOrder on one of
-// those accounts waits for the whole batch. 256 keeps a full batch well under a second (TECH-SPEC §6.4).
+// those accounts waits for the whole batch (about 1 s for a full batch under the k6 load). 256 beat 64
+// in measured runs: fewer, bigger batches pay the per-batch lock waits less often (TECH-SPEC §6.4).
 // MaxBatch 是一个事务最多结算的事件数。批次越大，越多事件分摊一次提交；但批次碰过的行要到提交才放锁，
-// 这些账户上的下单要等整批做完。256 让一个满批远低于一秒（技术方案 §6.4）。
+// 这些账户上的下单要等整批做完（k6 负载下一个满批约 1 秒）。实测 256 比 64 好：批次少而大，每批的锁等待付得少（技术方案 §6.4）。
 const MaxBatch = 256
 
 // maxBackoff caps the wait between two attempts, so a recovered database is picked up within 5s.

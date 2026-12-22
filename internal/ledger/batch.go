@@ -119,6 +119,7 @@ func (b *batchLocks) lockAccounts(ctx context.Context, tx *sql.Tx, accountIDs ..
 	return lockAccounts(ctx, tx, accountIDs...)
 }
 
+// holdsAll reports whether this batch already locked every one of accountIDs. holdsAll 判断本批次是否已经锁了全部这些账户。
 func (b *batchLocks) holdsAll(accountIDs []int64) bool {
 	for _, id := range accountIDs {
 		if !b.locked[id] {
