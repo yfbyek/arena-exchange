@@ -1,0 +1,47 @@
+/* Bottom-right stack on wide screens, full width at the bottom on phones. 宽屏在右下角，手机上贴底占满宽度。 */
+.stack {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(380px, calc(100vw - 32px));
+  pointer-events: none; /* the empty area never blocks clicks 空白处不挡点击 */
+}
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 40%);
+  font-size: 13px;
+}
+.success {
+  border-left-color: var(--green);
+}
+.error {
+  border-left-color: var(--red);
+}
+.text {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.close {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.close:hover {
+  color: var(--text);
+}
