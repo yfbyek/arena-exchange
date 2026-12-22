@@ -10,14 +10,14 @@
 // Env: DB_DSN (default the docker-compose `arena` DB on :3307), HTTP_ADDR (default 127.0.0.1:8080:
 // loopback only, so a dev run is not reachable from the network; set :8080 to listen on every interface,
 // as the API container does), ADMIN_KEY (default "change-me" with a warning — dev only), TRUSTED_PROXIES
-// (default empty: comma-separated IPs/CIDRs of proxies whose X-Forwarded-For is believed, TECH-SPEC §7.2).
+// (default empty: comma-separated IPs/CIDRs of proxies exempt from the per-IP stream cap, TECH-SPEC §7.2).
 //
 // exchange 命令在一个进程里跑起整个交易所（技术方案 §1）：MySQL 账本、撮合引擎 goroutine、结算 goroutine 和 Hertz 接口。
 // 启动：读环境变量 → 打开并 ping MySQL → 账本 → 引擎 → 把未完成订单装回订单簿（恢复，§5.4）→ 启动引擎 → 启动结算 → 启动行情推送 hub → 开放 HTTP。
 // 收到 SIGINT/SIGTERM 时关闭（§8）：停 HTTP（先停 hub，关掉打开的推送；再等进行中的请求）→ 停引擎 → 让结算把已发出的事件处理完（最多 10 秒）→ 关数据库。
 // 环境变量：DB_DSN（默认 docker-compose 的 arena 库，端口 3307）、HTTP_ADDR（默认 127.0.0.1:8080：只听本机回环地址，
 // 开发时局域网连不上；要听所有网卡就设成 :8080，API 容器就是这么设的）、ADMIN_KEY（默认 change-me 并警告，仅限开发）、
-// TRUSTED_PROXIES（默认为空：逗号分隔的代理 IP/CIDR，只相信这些代理发来的 X-Forwarded-For，技术方案 §7.2）。
+// TRUSTED_PROXIES（默认为空：逗号分隔的代理 IP/CIDR，这些代理不受每 IP 推送限制，技术方案 §7.2）。
 package main
 
 import (
@@ -63,9 +63,11 @@ func run() int {
 		slog.Warn("ADMIN_KEY not set; using the dev default — set it outside local dev")
 	}
 
-	// TRUSTED_PROXIES (TECH-SPEC §7.2): proxies whose X-Forwarded-For the stream's per-IP limit believes.
-	// Empty = trust nobody, even on loopback. A typo stops startup rather than trusting the wrong hosts.
-	// TRUSTED_PROXIES（技术方案 §7.2）：推送的每 IP 限制相信其 X-Forwarded-For 的代理。为空 = 谁都不信，回环地址也不信。写错就启动失败，而不是信错主机。
+	// TRUSTED_PROXIES (TECH-SPEC §7.2): proxies that carry many users, so the stream's per-IP cap skips
+	// them (the global cap still applies). X-Forwarded-For is never read. Empty = exempt nobody, even on
+	// loopback. A typo stops startup rather than exempting the wrong hosts.
+	// TRUSTED_PROXIES（技术方案 §7.2）：带着很多用户的代理，推送的每 IP 限制跳过它们（总数限制照样生效）。从不读 X-Forwarded-For。
+	// 为空 = 谁都不豁免，回环地址也不。写错就启动失败，而不是豁免错的主机。
 	trusted, err := api.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
 	if err != nil {
 		slog.Error("bad TRUSTED_PROXIES", "err", err)

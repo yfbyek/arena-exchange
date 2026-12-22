@@ -65,7 +65,7 @@ func TestHubSendsStateThenOnlyChanges(t *testing.T) {
 	h := manualHub(e, 8, 10)
 	ctx := context.Background()
 
-	initial, s, err := h.Subscribe(testIP)
+	initial, s, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
 	require.Empty(t, initial) // nothing polled yet 还没轮询过
 
@@ -82,7 +82,7 @@ func TestHubSendsStateThenOnlyChanges(t *testing.T) {
 	require.NoError(t, h.poll(ctx))
 	requireNoFrame(t, s)
 
-	initial, _, err = h.Subscribe(testIP)
+	initial, _, err = h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
 	require.Len(t, initial, 2)
 	require.Equal(t, "event: book\ndata: {\"bids\":[[\"40000.00\",\"0.1000\"]],\"asks\":[]}\n\n", string(initial[0]))
@@ -96,7 +96,7 @@ func TestHubTrades(t *testing.T) {
 	h := manualHub(e, 16, 10)
 	ctx := context.Background()
 	require.NoError(t, h.poll(ctx))
-	_, s, err := h.Subscribe(testIP)
+	_, s, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
 
 	seller, buyer := e.user(), e.user()
@@ -123,7 +123,7 @@ func TestHubTrades(t *testing.T) {
 	// The frame equals GET /trades for the same trades. 帧和 GET /trades 对同样成交的结果一致。
 	code, body := e.do("GET", "/v1/markets/BTC-USDT/trades", "")
 	require.Equal(t, 200, code)
-	initial, _, err := h.Subscribe(testIP)
+	initial, _, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
 	require.Equal(t, "event: trades\ndata: "+string(body)+"\n\n", string(initial[1]))
 
@@ -143,9 +143,9 @@ func TestHubDropsSlowClient(t *testing.T) {
 	e := newEnv(t, true)
 	h := manualHub(e, 2, 10)
 	ctx := context.Background()
-	_, slow, err := h.Subscribe(testIP)
+	_, slow, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
-	_, fast, err := h.Subscribe(testIP)
+	_, fast, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
 
 	require.NoError(t, h.poll(ctx)) // book + trades: both buffers (2) are now full 两个缓冲（2）都满了
@@ -171,15 +171,15 @@ func TestHubDropsSlowClient(t *testing.T) {
 func TestHubMaxClients(t *testing.T) {
 	e := newEnv(t, true)
 	h := manualHub(e, 1, 2)
-	_, a, err := h.Subscribe(testIP)
+	_, a, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
-	_, _, err = h.Subscribe(testIP)
+	_, _, err = h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
-	_, _, err = h.Subscribe(testIP)
+	_, _, err = h.Subscribe(streamClient{ip: testIP})
 	require.ErrorIs(t, err, errTooManyStreams)
 	h.Unsubscribe(a)
 	h.Unsubscribe(a) // twice is fine 调两次也没问题
-	_, _, err = h.Subscribe(testIP)
+	_, _, err = h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
 }
 
@@ -188,7 +188,7 @@ func TestHubMaxClients(t *testing.T) {
 func TestHubRunClosesClientsOnShutdown(t *testing.T) {
 	e := newEnv(t, true)
 	h := NewHub(e.eng, e.l, testHubConfig)
-	_, s, err := h.Subscribe(testIP)
+	_, s, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -203,7 +203,7 @@ func TestHubRunClosesClientsOnShutdown(t *testing.T) {
 	}
 	for range s.frames { // drain what was buffered; the loop ends because the channel is closed 收完缓冲；通道关闭所以循环会结束
 	}
-	_, _, err = h.Subscribe(testIP)
+	_, _, err = h.Subscribe(streamClient{ip: testIP})
 	require.ErrorIs(t, err, errHubClosed)
 }
 
@@ -213,17 +213,17 @@ func TestHubRunClosesClientsOnShutdown(t *testing.T) {
 func TestHubDroppedClientKeepsSlotUntilUnsubscribe(t *testing.T) {
 	e := newEnv(t, true)
 	h := manualHub(e, 1, 1)
-	_, s, err := h.Subscribe(testIP)
+	_, s, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
 	require.NoError(t, h.poll(context.Background())) // book fills the buffer (1), trades → dropped book 填满缓冲（1），trades → 被断开
 	h.mu.Lock()
 	require.Empty(t, h.clients) // no more broadcasts to it 不再给它广播
 	h.mu.Unlock()
 
-	_, _, err = h.Subscribe("198.51.100.7")
+	_, _, err = h.Subscribe(streamClient{ip: "198.51.100.7"})
 	require.ErrorIs(t, err, errTooManyStreams) // its slot is still taken 它的名额还占着
 	h.Unsubscribe(s)                           // its handler returns 它的处理函数返回
-	_, _, err = h.Subscribe("198.51.100.7")
+	_, _, err = h.Subscribe(streamClient{ip: "198.51.100.7"})
 	require.NoError(t, err)
 }
 
@@ -233,17 +233,17 @@ func TestHubPerIPLimit(t *testing.T) {
 	e := newEnv(t, true)
 	h := manualHub(e, 4, 10)
 	h.cfg.PerIP = 2
-	_, a1, err := h.Subscribe(testIP)
+	_, a1, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
-	_, a2, err := h.Subscribe(testIP)
+	_, a2, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
-	_, _, err = h.Subscribe(testIP)
+	_, _, err = h.Subscribe(streamClient{ip: testIP})
 	require.ErrorIs(t, err, errTooManyFromIP)
-	_, b, err := h.Subscribe("198.51.100.7")
+	_, b, err := h.Subscribe(streamClient{ip: "198.51.100.7"})
 	require.NoError(t, err)
 
 	h.Unsubscribe(a1)
-	_, a3, err := h.Subscribe(testIP)
+	_, a3, err := h.Subscribe(streamClient{ip: testIP})
 	require.NoError(t, err)
 	for _, s := range []*subscriber{a2, a3, b} {
 		h.Unsubscribe(s)
@@ -252,4 +252,29 @@ func TestHubPerIPLimit(t *testing.T) {
 	defer h.mu.Unlock()
 	require.Zero(t, h.slots)
 	require.Empty(t, h.slotsByIP)
+}
+
+// Fail closed: an empty IP is never "no limit"; it shares the capped unknown bucket. Only an explicit
+// trusted proxy skips the per-IP cap, and even it stays under the global cap.
+// 收紧：空 IP 绝不等于「不限」，它共用受限的 unknown 桶。只有明确的受信任代理才跳过每 IP 限制，而且它仍受总数限制。
+func TestHubEmptyIPCappedProxyExempt(t *testing.T) {
+	e := newEnv(t, true)
+	h := manualHub(e, 4, 4)
+	h.cfg.PerIP = 2
+	for range 2 {
+		_, _, err := h.Subscribe(streamClient{ip: ""})
+		require.NoError(t, err)
+	}
+	_, _, err := h.Subscribe(streamClient{ip: ""})
+	require.ErrorIs(t, err, errTooManyFromIP)
+	_, _, err = h.Subscribe(streamClient{ip: unknownClient})
+	require.ErrorIs(t, err, errTooManyFromIP, "same bucket as empty 和空 IP 同一个桶")
+
+	proxy := streamClient{ip: "172.29.40.10", exempt: true}
+	for range 2 { // 2 more than PerIP would allow… 比 PerIP 允许的多 2 条……
+		_, _, err := h.Subscribe(proxy)
+		require.NoError(t, err)
+	}
+	_, _, err = h.Subscribe(proxy) // …until the global cap (4) 直到总数上限（4）
+	require.ErrorIs(t, err, errTooManyStreams)
 }

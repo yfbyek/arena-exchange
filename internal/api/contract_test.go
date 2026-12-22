@@ -233,7 +233,7 @@ func (k *contract) checkStream(e *env) {
 
 	var subs []*subscriber
 	for i := range testHubConfig.MaxClients - 1 { // the open stream already holds one slot 打开的推送已经占了一个名额
-		_, s, err := e.hub.Subscribe(fmt.Sprintf("192.0.2.%d", i))
+		_, s, err := e.hub.Subscribe(streamClient{ip: fmt.Sprintf("192.0.2.%d", i)})
 		require.NoError(t, err)
 		subs = append(subs, s)
 	}

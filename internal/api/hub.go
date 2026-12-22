@@ -116,13 +116,13 @@ func sseFrame(event string, v any) ([]byte, error) {
 	return fmt.Appendf(nil, "event: %s\ndata: %s\n\n", event, data), nil
 }
 
-// Subscribe registers a client from ip ("" = unknown client behind a trusted proxy) and takes one slot, which the caller MUST give back with
-// Unsubscribe (defer it). It returns the frames that describe the current state (send them first) and the
-// subscriber whose channel carries every later change. Both happen under one lock, so a change is either
-// already in the initial frames or arrives on the channel: never lost, never doubled.
-// Subscribe 登记一个来自 ip 的客户端并占用一个名额，调用方**必须**用 Unsubscribe 归还（用 defer）。返回描述当前状态的帧（先发它们），
+// Subscribe registers client c and takes one slot, which the caller MUST give back with Unsubscribe (defer
+// it). It returns the frames that describe the current state (send them first) and the subscriber whose
+// channel carries every later change. Both happen under one lock, so a change is either already in the
+// initial frames or arrives on the channel: never lost, never doubled.
+// Subscribe 登记客户端 c 并占用一个名额，调用方**必须**用 Unsubscribe 归还（用 defer）。返回描述当前状态的帧（先发它们），
 // 以及之后每次变化都会送达的订阅者。两件事在同一把锁里完成，所以一次变化要么已经在初始帧里，要么会从通道送来：不丢、不重。
-func (h *Hub) Subscribe(ip string) ([][]byte, *subscriber, error) {
+func (h *Hub) Subscribe(c streamClient) ([][]byte, *subscriber, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -131,14 +131,18 @@ func (h *Hub) Subscribe(ip string) ([][]byte, *subscriber, error) {
 	if h.slots >= h.cfg.MaxClients {
 		return nil, nil, errTooManyStreams
 	}
-	// ip "" = a client behind a trusted proxy that didn't say who it is (proxies.go): no per-IP cap for
-	// it, only the global one. ip 为 "" = 受信任代理后面、没说明身份的客户端（见 proxies.go）：不做每 IP 限制，只受总数限制。
-	if ip != "" && h.slotsByIP[ip] >= h.cfg.PerIP {
+	// Fail closed: an empty IP is never "no limit", it shares the capped unknown bucket. Only a trusted
+	// proxy (classify in proxies.go) skips the per-IP cap.
+	// 收紧：空 IP 绝不等于「不限」，它和其他未知客户端共用一个受限的桶。只有受信任的代理（proxies.go 的 classify）不受每 IP 限制。
+	if c.ip == "" {
+		c.ip = unknownClient
+	}
+	if !c.exempt && h.slotsByIP[c.ip] >= h.cfg.PerIP {
 		return nil, nil, errTooManyFromIP
 	}
 	h.slots++
-	h.slotsByIP[ip]++
-	s := &subscriber{frames: make(chan []byte, h.cfg.Buffer), ip: ip}
+	h.slotsByIP[c.ip]++
+	s := &subscriber{frames: make(chan []byte, h.cfg.Buffer), ip: c.ip}
 	h.clients[s] = struct{}{}
 	var initial [][]byte
 	for _, f := range [][]byte{h.bookFrame, h.tradesFrame} {

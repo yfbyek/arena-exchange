@@ -184,7 +184,8 @@ export interface paths {
          *     A client too slow to keep up is disconnected; EventSource reconnects and gets the full state again.
          *     The stream also ends after 30 minutes (EventSource reconnects) and on server shutdown.
          *     Limits (the stream is public): 503 BUSY when the server already has 1,000 streams or your client IP
-         *     already has 5 (the TCP peer; X-Forwarded-For counts only when the peer is a configured trusted proxy).
+         *     already has 5 (counted by the TCP peer address; X-Forwarded-For is ignored; a configured trusted proxy
+         *     such as the web app's /api rewrite skips the per-IP cap).
          */
         get: operations["marketStream"];
         put?: never;
@@ -1100,7 +1101,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Event stream (never ends by itself) */
+            /** @description Event stream (open until one of the endings above) */
             200: {
                 headers: {
                     [name: string]: unknown;

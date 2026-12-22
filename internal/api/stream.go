@@ -38,7 +38,7 @@ func (a *handlers) stream(ctx context.Context, c *app.RequestContext) {
 		writeError(c, http.StatusServiceUnavailable, "BUSY", "market stream is not running")
 		return
 	}
-	initial, sub, err := a.Hub.Subscribe(a.TrustedProxies.streamClient(c))
+	initial, sub, err := a.Hub.Subscribe(a.TrustedProxies.classify(remoteIP(c)))
 	if err != nil {
 		writeError(c, http.StatusServiceUnavailable, "BUSY", err.Error())
 		return
@@ -117,10 +117,10 @@ func (a *handlers) stream(ctx context.Context, c *app.RequestContext) {
 }
 
 // remoteIP is the IP of the TCP peer, the one address a client cannot fake. We don't use Hertz's
-// c.ClientIP(): it reads X-Forwarded-For / X-Real-IP from ANY peer. Forwarded headers are considered only
-// for trusted proxies, in proxies.go.
-// remoteIP 是 TCP 对端的 IP，客户端唯一伪造不了的地址。不用 Hertz 的 c.ClientIP()：它对**任何**对端都读 X-Forwarded-For / X-Real-IP。
-// 转发头只对受信任的代理才考虑，见 proxies.go。
+// c.ClientIP(): it reads X-Forwarded-For / X-Real-IP, which any client can forge (proxies.go explains why we
+// never read them).
+// remoteIP 是 TCP 对端的 IP，客户端唯一伪造不了的地址。不用 Hertz 的 c.ClientIP()：它读 X-Forwarded-For / X-Real-IP，
+// 任何客户端都能伪造（为什么从不读它们见 proxies.go）。
 func remoteIP(c *app.RequestContext) string {
 	addr := c.RemoteAddr().String()
 	host, _, err := net.SplitHostPort(addr)

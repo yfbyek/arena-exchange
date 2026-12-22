@@ -180,7 +180,7 @@ func TestStreamHeartbeat(t *testing.T) {
 func TestStreamBusy(t *testing.T) {
 	e := newEnv(t, true)
 	for i := range testHubConfig.MaxClients {
-		_, _, err := e.hub.Subscribe(fmt.Sprintf("192.0.2.%d", i))
+		_, _, err := e.hub.Subscribe(streamClient{ip: fmt.Sprintf("192.0.2.%d", i)})
 		require.NoError(t, err)
 	}
 	code, body := e.do("GET", "/v1/markets/BTC-USDT/stream", "")

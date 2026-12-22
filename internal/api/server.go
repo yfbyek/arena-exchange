@@ -19,8 +19,8 @@ type Deps struct {
 	Engine   *engine.Engine // matching; reached only through TrySubmit + reply channels 撮合；只通过 TrySubmit 和回复通道访问
 	AdminKey string         // X-Admin-Key for /admin/*; "" disables admin routes 为空则关闭管理接口
 	Hub      *Hub           // market stream fan-out; nil → /stream answers 503 行情推送；为 nil 时 /stream 回 503
-	// TrustedProxies: peers whose X-Forwarded-For we believe (TRUSTED_PROXIES; empty = nobody), see proxies.go.
-	// TrustedProxies：相信其 X-Forwarded-For 的对端（TRUSTED_PROXIES；为空 = 谁都不信），见 proxies.go。
+	// TrustedProxies: proxies exempt from the per-IP stream cap (TRUSTED_PROXIES; empty = nobody), see proxies.go.
+	// TrustedProxies：不受每 IP 推送限制的代理（TRUSTED_PROXIES；为空 = 谁都不豁免），见 proxies.go。
 	TrustedProxies TrustedProxies
 	Now            func() time.Time
 }
