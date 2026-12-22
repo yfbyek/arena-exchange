@@ -1,45 +1,72 @@
 # Arena Exchange
 
 [![CI](https://github.com/yfbyek/arena-exchange/actions/workflows/ci.yml/badge.svg)](https://github.com/yfbyek/arena-exchange/actions/workflows/ci.yml)
+![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)
+![MySQL 8.0](https://img.shields.io/badge/MySQL-8.0-4479A1?logo=mysql&logoColor=white)
+![Next.js 16](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > ⚠️ **Demo — no real funds.** Play money only: no real deposits, withdrawals, trading or gambling.
 
-A small crypto exchange (one market, BTC-USDT, limit orders only) built to show a **correct, concurrent money
-system from the database to the browser**: a double-entry MySQL ledger with holds and idempotency keys, an
-in-memory single-writer matching engine, a Go HTTP API (Hertz) and a Next.js trading page. Every balance change
-is one database transaction whose entries sum to zero, and a reconciliation job proves the books still balance
-after tests, end-to-end runs and load tests.
+**A small play-money crypto exchange (BTC-USDT, limit orders) that shows a correct, concurrent money system
+end to end: a double-entry MySQL ledger, a single-writer Go matching engine, batched settlement, and a live
+Next.js trading page.**
 
-![The /trade page on the real API: order book with depth bars, order form, balances, open orders and trades with fees](docs/screenshots/trade-live.png)
+![Demo: Alice registers, claims play money and rests a buy; Bob sells into it over the API; the trade reaches her page over SSE; she cancels the rest and the hold is released; reconciliation is ok](docs/screenshots/demo.gif)
 
-*The `/trade` page on the real API: a trader who bought into the asks and sold into the bids (four fills at the
-makers' prices, 0.1% fee on the sells) and rests two orders; clicking the 50,200.00 ask filled the form.*
+*Recorded by Playwright against the real API and MySQL (`cd web && pnpm demo:gif`): Alice trades in the
+browser, Bob over the API; the trade arrives by Server-Sent Events, with no reload.*
+
+## What's interesting here
+
+- **Found and fixed a throughput bottleneck, with numbers.** Under a 200-VU k6 crossing load the settler
+  committed one transaction per trade and settled only ~10 trades/s, so 76% of orders got 503 `BUSY`.
+  Batched settlement (group commit, up to 256 events per transaction) plus client-side query interpolation:
+  **~250 trades/s, BUSY 76% → 12%**, 3.4× as many accepted orders. The cost is stated too: accepted-order
+  p95 went from 212 to 758 ms ([benchmarks](#benchmarks)).
+- **2,345 orders/s** accepted when nothing crosses (p50 60 ms), each one a durable MySQL transaction
+  (hold + order row + outbox) on one laptop.
+- **Books that are checked to balance.** Every balance change is one transaction whose double-entry entries sum to
+  zero; a five-check reconciliation runs after tests, end-to-end runs and every load test (clean after all 8
+  benchmark runs).
+- **Safe under retries and races.** Namespaced idempotency keys behind a UNIQUE index (a retried order returns
+  the original; a trade settles exactly once), a conditional `UPDATE … WHERE available >= ?` (100 concurrent
+  holds on a balance of 50 → exactly 50 succeed), one global lock order (accounts, then orders, ascending) so
+  settlement and cancels can't deadlock, and a lock-free engine: one goroutine owns the order book.
+- **The API contract is tested, not just written.** [docs/openapi.yaml](docs/openapi.yaml) is the source of
+  interactive docs, of a contract test that calls every endpoint and validates each response against it, and of
+  the web's generated TypeScript types (CI fails if they are stale).
+- **Live market data over SSE.** One hub takes one engine snapshot and one trades query every 200 ms however
+  many viewers there are, encodes each change once, and drops slow clients instead of waiting for them.
 
 ## Architecture
 
 One Go process with clear package boundaries (TECH-SPEC §1). Each package could become its own service later.
+The numbers ①–④ follow one order: hold the funds, hand it to the engine, match, settle.
 
+```mermaid
+flowchart TB
+  B["Browser: Next.js /trade"] -->|"REST /api/*"| N["Next.js rewrite<br/>/api/* → /v1/*"]
+  N --> A
+  subgraph P["cmd/exchange: one Go process"]
+    A["Hertz API<br/>auth · rate limit · handlers"]
+    A -->|"① hold funds"| L["ledger.PlaceOrder<br/>1 MySQL tx"]
+    A -->|"② command channel"| E["engine goroutine<br/>single writer, order book"]
+    E -->|"③ one ordered<br/>event channel"| S["settler goroutine<br/>batch group commit"]
+    H["SSE hub<br/>every 200 ms"] -->|"book snapshot"| E
+  end
+  L --> DB[("MySQL 8.0<br/>journals · entries · balances<br/>orders · trades · outbox")]
+  S -->|"④ ≤ 256 events per tx"| DB
+  H -->|"new trades"| DB
+  H -.->|"SSE: book + trades"| B
+  R["recon: 5 checks<br/>after every test and load run"] --> DB
 ```
- Browser (Next.js /trade: live book + trades over SSE, polling as fallback)
-        │  REST JSON  /api/*  ──(Next dev rewrite)──►  :8080/v1/*
-        ▼
- ┌─────────────────────────── cmd/exchange (one Go process) ───────────────────────────┐
- │                                                                                     │
- │  internal/api (Hertz)                                                               │
- │   request-id → access log (redacted) → auth → handler                               │
- │      │ place order: ledger.PlaceOrder (tx) ──► then send PlaceCmd                   │
- │      │ cancel / book: send CancelCmd / SnapshotCmd (with a reply channel)           │
- │      ▼                                                                              │
- │  internal/engine  ── one goroutine owns the order book ──                           │
- │      │ emits events in order: Trade, Cancelled                                      │
- │      ▼  (one channel)                                                               │
- │  settler goroutine ──► ledger.SettleTrade / ledger.ReleaseHold (tx)                 │
- │                                                                                     │
- │  internal/ledger  ── every money change, raw SQL, one DB transaction each ──        │
- └──────────────────────────────────────────┬──────────────────────────────────────────┘
-                                            ▼
-                             MySQL 8.0 (Docker, host port 3307)
-```
+
+Requests pass request-id → access log (redacted) → auth → handler. Placing an order commits the hold first,
+then sends `PlaceCmd`; cancel and book requests send `CancelCmd` / `SnapshotCmd` with a reply channel. The
+engine emits `Trade` and `Cancelled` events on one channel, so the settler applies them in exactly the order
+they happened. The page gets the book and trades over SSE (through the same `/api` rewrite) and polls the rest,
+falling back to polling if the stream drops.
 
 | Component | Why it exists |
 |---|---|
@@ -149,9 +176,15 @@ page uses (book and trades, TECH-SPEC §7.2). It is limited to 5 streams per TCP
 
 ## Screenshots
 
-[Desktop, real API](docs/screenshots/trade-live.png) (above) · [phone, 390 px wide](docs/screenshots/trade-mobile.png) ·
+![The /trade page on the real API: order book with depth bars, order form, balances, open orders and trades with fees](docs/screenshots/trade-live.png)
+
+*The `/trade` page on the real API: a trader who bought into the asks and sold into the bids (four fills at the
+makers' prices, 0.1% fee on the sells) and rests two orders; clicking the 50,200.00 ask filled the form.*
+
+[Demo GIF](docs/screenshots/demo.gif) (top) · [desktop, real API](docs/screenshots/trade-live.png) (above) · [phone, 390 px wide](docs/screenshots/trade-mobile.png) ·
 [mock mode](docs/screenshots/trade-mock.png). The real-API ones are taken by Playwright:
-`cd web && SCREENSHOTS=1 pnpm test:e2e screenshots` (on a freshly reset database).
+`cd web && SCREENSHOTS=1 pnpm test:e2e screenshots`, and the GIF with `cd web && pnpm demo:gif` (needs
+`ffmpeg`; both on a freshly reset database).
 
 ## Project layout
 
@@ -194,6 +227,8 @@ of value:
 
 ## Docs
 
+- [docs/INTERVIEW.md](docs/INTERVIEW.md): the project in 30 seconds and 2 minutes, one order traced through
+  the system, the trade-offs, the hardest bugs, and likely interview questions with short answers.
 - [docs/PRD.md](docs/PRD.md): what is built, for whom, and how each feature is accepted.
 - [docs/TECH-SPEC.md](docs/TECH-SPEC.md): how: money model, ledger, locking, engine, failure cases, API.
 - [docs/learn/](docs/learn/): eleven learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
