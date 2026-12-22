@@ -1,44 +1,71 @@
 openapi: 3.0.3
 info:
   title: Arena Exchange API
-  version: 1.0.0
+  version: 1.1.0
   description: |
-    Demo exchange — **no real funds**. Amounts and IDs are decimal **strings** (JS numbers lose precision).
-    Prices have 2 decimals (tick 0.01 USDT), quantities 4 decimals (lot 0.0001 BTC), balances the asset's scale.
-    Errors always look like `{"error":{"code","message","request_id"}}`. See docs/TECH-SPEC.md §7.
+    Demo exchange for one pair, BTC-USDT — **no real funds** (play money from the faucet).
+    Interactive docs: `GET /docs`. Raw spec: `GET /openapi.yaml` (also `GET /v1/docs`).
+
+    **Amounts and IDs are decimal strings.** A JSON number is a float64 in JavaScript: it cannot hold
+    0.1 exactly and loses int64 IDs above 2^53. Prices have 2 decimals (tick 0.01 USDT, max 1,000,000.00),
+    quantities 4 decimals (lot 0.0001 BTC, max 100.0000), balances the asset's scale (USDT 6, BTC 8).
+    Times are RFC 3339 in UTC.
+
+    **Idempotency.** `POST /v1/orders` needs an `Idempotency-Key` header (≤ 64 chars, e.g. a UUID made once
+    per click). Sending the same key again returns the ORIGINAL order with 200 — even if the body differs —
+    and never holds funds twice, so retrying after a timeout is always safe. The faucet needs no key: the
+    server keys the claim by user and UTC date.
+
+    **Errors** always look like `{"error":{"code","message","request_id"}}`. `code` is one of the
+    `ErrorCode` values; each response below lists the codes it can carry. `request_id` is also in the
+    `X-Request-Id` header of every response: quote it when reporting a problem.
+
+    **Updates.** Matching is asynchronous: `POST /v1/orders` returns as soon as funds are held; trades
+    appear after settlement (usually within milliseconds). For live data use
+    `GET /v1/markets/BTC-USDT/stream` (Server-Sent Events): the server checks for changes every ~200 ms,
+    sends an event only when something changed, and a `: ping` comment every 15 s. Polling `/book` and
+    `/trades` once a second is the fallback.
 servers:
-  - url: http://localhost:8080/v1
+  - url: /
+    description: Same origin as this document (the Go API; http://localhost:8080 in dev)
 security:
   - ApiKey: []
+tags:
+  - { name: account, description: "Register, faucet, balances" }
+  - { name: orders, description: "Place, list and cancel limit orders; my trades" }
+  - { name: market, description: "Public market data (no API key)" }
+  - { name: admin, description: "Operator endpoints (X-Admin-Key)" }
+  - { name: docs, description: "This document" }
 
 paths:
-  /auth/register:
+  /v1/auth/register:
     post:
+      tags: [account]
+      operationId: register
       summary: Create a demo user and return its API key (shown once)
+      description: The server stores only a SHA-256 hash of the key, so it cannot show it again.
       security: []
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [email]
-              properties: { email: { type: string, format: email } }
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+            example: { email: alice@example.com }
       responses:
         "201":
           description: Created
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  user_id: { type: string, example: "1" }
-                  api_key: { type: string, example: "ak_7K3Q9..." }
-        "400": { $ref: "#/components/responses/Error" }
-        "409": { description: EMAIL_TAKEN, $ref: "#/components/responses/Error" }
+              schema: { $ref: "#/components/schemas/RegisterResponse" }
+              example: { user_id: "10485760123", api_key: "ak_7K3Q9ZP2XW8M4N6B5V1C0LDHJT" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/EmailTaken" }
+        "500": { $ref: "#/components/responses/Internal" }
 
-  /faucet:
+  /v1/faucet:
     post:
+      tags: [account]
+      operationId: faucet
       summary: Credit 10,000 USDT + 1 BTC of play money, once per UTC day
       description: No Idempotency-Key needed; the server keys the claim by user and UTC date.
       responses:
@@ -46,14 +73,19 @@ paths:
           description: New balances
           content:
             application/json:
-              schema:
-                type: object
-                properties: { balances: { type: array, items: { $ref: "#/components/schemas/Balance" } } }
-        "401": { $ref: "#/components/responses/Error" }
-        "409": { description: FAUCET_ALREADY_CLAIMED, $ref: "#/components/responses/Error" }
+              schema: { $ref: "#/components/schemas/FaucetResponse" }
+              example:
+                balances:
+                  - { asset: USDT, available: "10000.000000", held: "0.000000" }
+                  - { asset: BTC, available: "1.00000000", held: "0.00000000" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/FaucetAlreadyClaimed" }
+        "500": { $ref: "#/components/responses/Internal" }
 
-  /balances:
+  /v1/balances:
     get:
+      tags: [account]
+      operationId: balances
       summary: Available and held per asset (USDT first, then BTC)
       responses:
         "200":
@@ -61,60 +93,111 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: "#/components/schemas/Balance" } }
-        "401": { $ref: "#/components/responses/Error" }
+              example:
+                - { asset: USDT, available: "9500.000000", held: "500.000000" }
+                - { asset: BTC, available: "1.00000000", held: "0.00000000" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
 
-  /orders:
+  /v1/orders:
     post:
+      tags: [orders]
+      operationId: placeOrder
       summary: Place a limit order (BTC-USDT)
       description: |
-        Funds are held in the same transaction as the order row. Matching happens asynchronously.
-        Repeating a request with the same Idempotency-Key returns the ORIGINAL order with 200 —
-        even if the body differs — and never holds funds twice.
+        Funds are held in the same database transaction as the order row (a buy holds price × qty USDT,
+        a sell holds qty BTC). Matching happens asynchronously, so the answer is usually `status: new`.
+        Repeating a request with the same Idempotency-Key returns the ORIGINAL order with 200 — even if
+        the body differs — and never holds funds twice.
+        503 BUSY: the engine queue was full; the hold was released and the order stored as `rejected`
+        under this key, so retry with a NEW key.
       parameters:
-        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, maxLength: 64 } }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Unique per order you mean to place, e.g. a UUID made once per click.
+          schema: { type: string, minLength: 1, maxLength: 64 }
+          example: 3f1c2d9e-8b7a-4c6d-9e0f-1a2b3c4d5e6f
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [side, price, qty]
-              properties:
-                side: { type: string, enum: [buy, sell] }
-                price: { type: string, example: "50000.00", description: "multiple of 0.01, ≤ 1000000.00" }
-                qty: { type: string, example: "0.5000", description: "multiple of 0.0001, ≤ 100.0000" }
-                client_order_id: { type: string, maxLength: 64 }
+            schema: { $ref: "#/components/schemas/PlaceOrderRequest" }
+            example: { side: buy, price: "50000.00", qty: "0.1000", client_order_id: my-order-1 }
       responses:
-        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Order" } } } }
-        "200": { description: Replay of an earlier request with the same key, content: { application/json: { schema: { $ref: "#/components/schemas/Order" } } } }
-        "400": { description: "INVALID_REQUEST, MISSING_IDEMPOTENCY_KEY, INVALID_TICK, INVALID_LOT, OUT_OF_BOUNDS", $ref: "#/components/responses/Error" }
-        "401": { $ref: "#/components/responses/Error" }
-        "409": { description: "CLIENT_ORDER_ID_TAKEN — client_order_id already used by another order of yours", $ref: "#/components/responses/Error" }
-        "422": { description: INSUFFICIENT_FUNDS, $ref: "#/components/responses/Error" }
-        "503": { description: "BUSY — engine queue full; the hold was released and the order marked rejected", $ref: "#/components/responses/Error" }
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+              example: { id: "10485760123", side: buy, price: "50000.00", qty: "0.1000", filled_qty: "0.0000",
+                         status: new, client_order_id: my-order-1, created_at: "2026-12-21T10:00:00.123456Z" }
+        "200":
+          description: Replay of an earlier request with the same Idempotency-Key (the original order)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+              example: { id: "10485760123", side: buy, price: "50000.00", qty: "0.1000", filled_qty: "0.1000",
+                         status: filled, client_order_id: my-order-1, created_at: "2026-12-21T10:00:00.123456Z" }
+        "400": { $ref: "#/components/responses/OrderBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/ClientOrderIdTaken" }
+        "422": { $ref: "#/components/responses/InsufficientFunds" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Busy" }
     get:
-      summary: My orders
+      tags: [orders]
+      operationId: listOrders
+      summary: My orders, newest first
       parameters:
-        - { name: status, in: query, schema: { type: string, enum: [open, all], default: open } }
+        - name: status
+          in: query
+          description: "`open` = new + partially_filled; `all` = every status"
+          schema: { type: string, enum: [open, all], default: open }
       responses:
-        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Order" } } } } }
-        "401": { $ref: "#/components/responses/Error" }
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Order" } }
+              example:
+                - { id: "10485760123", side: buy, price: "50000.00", qty: "0.1000", filled_qty: "0.0400",
+                    status: partially_filled, client_order_id: null, created_at: "2026-12-21T10:00:00.123456Z" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
 
-  /orders/{id}:
+  /v1/orders/{id}:
     delete:
+      tags: [orders]
+      operationId: cancelOrder
       summary: Cancel an open order; releases the unfilled remainder's hold
+      description: |
+        200 means the money is already back: the server answers only after the hold was released.
+        Someone else's order gives 404, exactly like a missing one. 504 TIMEOUT: the cancel may still
+        complete; check GET /v1/orders.
       parameters:
-        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
       responses:
-        "200": { description: Cancelled, content: { application/json: { schema: { $ref: "#/components/schemas/Order" } } } }
-        "401": { $ref: "#/components/responses/Error" }
-        "404": { description: "ORDER_NOT_FOUND (also for other users' orders)", $ref: "#/components/responses/Error" }
-        "409": { description: ORDER_NOT_OPEN, $ref: "#/components/responses/Error" }
-        "503": { description: BUSY, $ref: "#/components/responses/Error" }
-        "504": { description: TIMEOUT, $ref: "#/components/responses/Error" }
+        "200":
+          description: Cancelled
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+              example: { id: "10485760123", side: buy, price: "50000.00", qty: "0.1000", filled_qty: "0.0000",
+                         status: cancelled, client_order_id: null, created_at: "2026-12-21T10:00:00.123456Z" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/OrderNotFound" }
+        "409": { $ref: "#/components/responses/OrderNotOpen" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Busy" }
+        "504": { $ref: "#/components/responses/Timeout" }
 
-  /trades/mine:
+  /v1/trades/mine:
     get:
+      tags: [orders]
+      operationId: myTrades
       summary: My recent trades, newest first
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
@@ -123,21 +206,18 @@ paths:
           description: OK
           content:
             application/json:
-              schema:
-                type: array
-                items:
-                  type: object
-                  properties:
-                    id: { type: string }
-                    side: { type: string, enum: [buy, sell] }
-                    price: { type: string, example: "49000.00" }
-                    qty: { type: string, example: "0.5000" }
-                    fee: { type: string, example: "24.500000", description: "USDT; non-zero only for the seller" }
-                    created_at: { type: string, format: date-time }
-        "401": { $ref: "#/components/responses/Error" }
+              schema: { type: array, items: { $ref: "#/components/schemas/MyTrade" } }
+              example:
+                - { id: "10485760999", side: sell, price: "49000.00", qty: "0.1000", fee: "4.900000",
+                    created_at: "2026-12-21T10:00:01.5Z" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
 
-  /markets/BTC-USDT/book:
+  /v1/markets/BTC-USDT/book:
     get:
+      tags: [market]
+      operationId: book
       summary: Order book, best price first on each side
       security: []
       parameters:
@@ -147,73 +227,382 @@ paths:
           description: OK
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  bids: { type: array, description: "[price, qty], high → low", items: { type: array, items: { type: string } }, example: [["50000.00", "0.5000"]] }
-                  asks: { type: array, description: "[price, qty], low → high", items: { type: array, items: { type: string } }, example: [["50100.00", "0.1200"]] }
-        "503": { description: BUSY, $ref: "#/components/responses/Error" }
-        "504": { description: TIMEOUT, $ref: "#/components/responses/Error" }
+              schema: { $ref: "#/components/schemas/Book" }
+              example: { bids: [["50000.00", "0.5000"], ["49990.00", "1.2000"]], asks: [["50100.00", "0.1200"]] }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "503": { $ref: "#/components/responses/Busy" }
+        "504": { $ref: "#/components/responses/Timeout" }
 
-  /admin/reconciliation:
+  /v1/markets/BTC-USDT/trades:
     get:
+      tags: [market]
+      operationId: marketTrades
+      summary: Latest settled trades of the market, newest first
+      description: Public. Only trades the ledger has settled. No user IDs and no fees.
+      security: []
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MarketTrades" }
+              example:
+                trades:
+                  - { id: "10485760999", price: "49000.00", qty: "0.1000", time: "2026-12-21T10:00:01.5Z" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/markets/BTC-USDT/stream:
+    get:
+      tags: [market]
+      operationId: marketStream
+      summary: Live book and trades (Server-Sent Events)
+      description: |
+        A long-lived `text/event-stream` response; open it with the browser's `EventSource`.
+        On connect the server sends `retry: 1000`, the current state (`book`, then `trades` with the latest
+        50), then an event whenever something changes (checked every ~200 ms) and a `: ping` comment every
+        15 s. Events:
+
+        - `event: book` — `data` is exactly the JSON of `GET /v1/markets/BTC-USDT/book?depth=10` (schema `Book`).
+        - `event: trades` — `data` is `{"trades":[…]}` (schema `MarketTrades`): trades settled since the last
+          event, newest first. Merge by `id`; on connect you get the latest 50 again.
+
+        A client too slow to keep up is disconnected; EventSource reconnects and gets the full state again.
+        The stream also ends on server shutdown. 503 BUSY when the server already has 1,000 streams.
+      security: []
+      responses:
+        "200":
+          description: Event stream (never ends by itself)
+          content:
+            text/event-stream:
+              schema: { type: string }
+              example: |
+                retry: 1000
+
+                event: book
+                data: {"bids":[["50000.00","0.5000"]],"asks":[["50100.00","0.1200"]]}
+
+                event: trades
+                data: {"trades":[{"id":"10485760999","price":"49000.00","qty":"0.1000","time":"2026-12-21T10:00:01.5Z"}]}
+
+                : ping
+        "503": { $ref: "#/components/responses/Busy" }
+
+  /v1/admin/reconciliation:
+    get:
+      tags: [admin]
+      operationId: reconciliation
       summary: Run reconciliation (admin)
+      description: Checks that the books balance (TECH-SPEC §3.7). `ok` is false when any check finds a mismatch.
       security: [{ AdminKey: [] }]
       responses:
         "200":
           description: Report
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  ok: { type: boolean }
-                  mismatches: { type: array, items: { type: string } }
-        "401": { $ref: "#/components/responses/Error" }
+              schema: { $ref: "#/components/schemas/ReconReport" }
+              example: { ok: true, mismatches: [] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/docs:
+    get:
+      tags: [docs]
+      operationId: specV1
+      summary: This OpenAPI file (YAML)
+      description: Same bytes as `GET /openapi.yaml`; kept under /v1 for the healthcheck and the dev proxy (`/api/docs`).
+      security: []
+      responses:
+        "200": { $ref: "#/components/responses/Spec" }
+
+  /openapi.yaml:
+    get:
+      tags: [docs]
+      operationId: spec
+      summary: This OpenAPI file (YAML)
+      security: []
+      responses:
+        "200": { $ref: "#/components/responses/Spec" }
 
   /docs:
     get:
-      summary: This OpenAPI file (also served at /docs without the /v1 prefix)
+      tags: [docs]
+      operationId: docsPage
+      summary: Interactive API docs (an HTML page that renders /openapi.yaml)
       security: []
       responses:
-        "200": { description: OK, content: { application/yaml: { schema: { type: string } } } }
+        "200":
+          description: HTML page
+          content:
+            text/html: { schema: { type: string } }
 
 components:
   securitySchemes:
-    ApiKey: { type: apiKey, in: header, name: X-API-Key }
-    AdminKey: { type: apiKey, in: header, name: X-Admin-Key }
+    ApiKey: { type: apiKey, in: header, name: X-API-Key, description: "From POST /v1/auth/register (ak_…)" }
+    AdminKey: { type: apiKey, in: header, name: X-Admin-Key, description: "The server's ADMIN_KEY" }
+
   schemas:
+    Id:
+      type: string
+      pattern: "^[0-9]+$"
+      description: int64 as a decimal string (time-ordered)
+      example: "10485760123"
+    Price:
+      type: string
+      pattern: "^[0-9]+\\.[0-9]{2}$"
+      description: USDT per 1 BTC, 2 decimals
+      example: "50000.00"
+    Qty:
+      type: string
+      pattern: "^[0-9]+\\.[0-9]{4}$"
+      description: BTC, 4 decimals
+      example: "0.1000"
+    Amount:
+      type: string
+      pattern: "^[0-9]+\\.[0-9]+$"
+      description: Balance in the asset's scale (USDT 6 decimals, BTC 8)
+      example: "9500.000000"
+    Side: { type: string, enum: [buy, sell] }
+    Asset: { type: string, enum: [USDT, BTC] }
+    OrderStatus:
+      type: string
+      enum: [new, partially_filled, filled, cancelled, rejected]
+      description: "`rejected` = the engine queue was full when the order arrived (503 BUSY)"
+
+    RegisterRequest:
+      type: object
+      required: [email]
+      properties: { email: { type: string, format: email, maxLength: 255 } }
+    RegisterResponse:
+      type: object
+      additionalProperties: false
+      required: [user_id, api_key]
+      properties:
+        user_id: { $ref: "#/components/schemas/Id" }
+        api_key: { type: string, pattern: "^ak_", description: "Shown once; send it as X-API-Key" }
     Balance:
       type: object
+      additionalProperties: false
+      required: [asset, available, held]
       properties:
-        asset: { type: string, enum: [USDT, BTC] }
-        available: { type: string, example: "9500.000000" }
-        held: { type: string, example: "500.000000" }
+        asset: { $ref: "#/components/schemas/Asset" }
+        available: { $ref: "#/components/schemas/Amount" }
+        held: { $ref: "#/components/schemas/Amount" }
+    FaucetResponse:
+      type: object
+      additionalProperties: false
+      required: [balances]
+      properties:
+        balances: { type: array, items: { $ref: "#/components/schemas/Balance" } }
+    PlaceOrderRequest:
+      type: object
+      required: [side, price, qty]
+      properties:
+        side: { $ref: "#/components/schemas/Side" }
+        price: { type: string, pattern: "^[0-9]+(\\.[0-9]+)?$", description: "multiple of 0.01, > 0, ≤ 1000000.00", example: "50000.00" }
+        qty: { type: string, pattern: "^[0-9]+(\\.[0-9]+)?$", description: "multiple of 0.0001, > 0, ≤ 100.0000", example: "0.1000" }
+        client_order_id: { type: string, maxLength: 64, description: "Optional label of yours; unique among your orders" }
     Order:
       type: object
+      additionalProperties: false
+      required: [id, side, price, qty, filled_qty, status, client_order_id, created_at]
       properties:
-        id: { type: string, example: "10485760123" }
-        side: { type: string, enum: [buy, sell] }
-        price: { type: string, example: "50000.00" }
-        qty: { type: string, example: "0.5000" }
-        filled_qty: { type: string, example: "0.0000" }
-        status: { type: string, enum: [new, partially_filled, filled, cancelled, rejected] }
+        id: { $ref: "#/components/schemas/Id" }
+        side: { $ref: "#/components/schemas/Side" }
+        price: { $ref: "#/components/schemas/Price" }
+        qty: { $ref: "#/components/schemas/Qty" }
+        filled_qty: { $ref: "#/components/schemas/Qty" }
+        status: { $ref: "#/components/schemas/OrderStatus" }
         client_order_id: { type: string, nullable: true }
         created_at: { type: string, format: date-time }
+    MyTrade:
+      type: object
+      description: "One of my trades, from my side's point of view"
+      additionalProperties: false
+      required: [id, side, price, qty, fee, created_at]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        side: { $ref: "#/components/schemas/Side" }
+        price: { $ref: "#/components/schemas/Price" }
+        qty: { $ref: "#/components/schemas/Qty" }
+        fee: { type: string, pattern: "^[0-9]+\\.[0-9]{6}$", description: "USDT; non-zero only for the seller", example: "4.900000" }
+        created_at: { type: string, format: date-time }
+    BookLevel:
+      type: array
+      description: "[price, total qty at that price]"
+      minItems: 2
+      maxItems: 2
+      items: { type: string }
+      example: ["50000.00", "0.5000"]
+    Book:
+      type: object
+      additionalProperties: false
+      required: [bids, asks]
+      properties:
+        bids: { type: array, description: "high → low", items: { $ref: "#/components/schemas/BookLevel" } }
+        asks: { type: array, description: "low → high", items: { $ref: "#/components/schemas/BookLevel" } }
+    MarketTrade:
+      type: object
+      description: "A settled trade as the public sees it (no users, no fee)"
+      additionalProperties: false
+      required: [id, price, qty, time]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        price: { $ref: "#/components/schemas/Price" }
+        qty: { $ref: "#/components/schemas/Qty" }
+        time: { type: string, format: date-time }
+    MarketTrades:
+      type: object
+      additionalProperties: false
+      required: [trades]
+      properties:
+        trades: { type: array, description: "newest first", items: { $ref: "#/components/schemas/MarketTrade" } }
+    ReconReport:
+      type: object
+      additionalProperties: false
+      required: [ok, mismatches]
+      properties:
+        ok: { type: boolean }
+        mismatches: { type: array, items: { type: string } }
+
+    ErrorCode:
+      type: string
+      enum: [INVALID_REQUEST, MISSING_IDEMPOTENCY_KEY, INVALID_TICK, INVALID_LOT, OUT_OF_BOUNDS, UNAUTHORIZED,
+             ORDER_NOT_FOUND, EMAIL_TAKEN, FAUCET_ALREADY_CLAIMED, ORDER_NOT_OPEN, CLIENT_ORDER_ID_TAKEN,
+             INSUFFICIENT_FUNDS, BUSY, TIMEOUT, INTERNAL]
     Error:
       type: object
+      description: The one error shape of every endpoint
+      additionalProperties: false
+      required: [error]
       properties:
         error:
           type: object
+          additionalProperties: false
+          required: [code, message, request_id]
           properties:
-            code:
-              type: string
-              enum: [INVALID_REQUEST, MISSING_IDEMPOTENCY_KEY, INVALID_TICK, INVALID_LOT, OUT_OF_BOUNDS, UNAUTHORIZED,
-                     ORDER_NOT_FOUND, EMAIL_TAKEN, FAUCET_ALREADY_CLAIMED, ORDER_NOT_OPEN, CLIENT_ORDER_ID_TAKEN, INSUFFICIENT_FUNDS, BUSY,
-                     TIMEOUT, INTERNAL]
+            code: { $ref: "#/components/schemas/ErrorCode" }
             message: { type: string }
-            request_id: { type: string }
+            request_id: { type: string, description: "Also in the X-Request-Id response header" }
+
+  # One response per (status, allowed codes). The allOf narrows Error.code to the codes that response can
+  # carry, so the contract test fails if, say, a 409 ever carries UNAUTHORIZED.
+  # 每个（状态码，允许的错误码）一个响应。allOf 把 Error.code 收窄到这个响应可能出现的错误码，契约测试就能发现「409 里出现 UNAUTHORIZED」这类错误。
   responses:
-    Error:
-      description: Error
-      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    BadRequest:
+      description: INVALID_REQUEST — malformed body, field or query parameter
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [INVALID_REQUEST] } } } }
+          example: { error: { code: INVALID_REQUEST, message: "limit must be an integer between 1 and 100", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    OrderBadRequest:
+      description: |
+        INVALID_REQUEST (bad JSON, side or number format; Idempotency-Key or client_order_id over 64 chars),
+        MISSING_IDEMPOTENCY_KEY, INVALID_TICK (price not a multiple of 0.01), INVALID_LOT (qty not a
+        multiple of 0.0001), OUT_OF_BOUNDS (≤ 0 or above the maximum)
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [INVALID_REQUEST, MISSING_IDEMPOTENCY_KEY, INVALID_TICK, INVALID_LOT, OUT_OF_BOUNDS] } } } }
+          example: { error: { code: INVALID_TICK, message: "price is not a multiple of the tick (0.01)", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    Unauthorized:
+      description: UNAUTHORIZED — missing or unknown API key (or admin key)
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [UNAUTHORIZED] } } } }
+          example: { error: { code: UNAUTHORIZED, message: "invalid API key", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    OrderNotFound:
+      description: ORDER_NOT_FOUND — no such order, or it belongs to another user
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [ORDER_NOT_FOUND] } } } }
+          example: { error: { code: ORDER_NOT_FOUND, message: "order not found", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    EmailTaken:
+      description: EMAIL_TAKEN — this email is already registered
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [EMAIL_TAKEN] } } } }
+          example: { error: { code: EMAIL_TAKEN, message: "email already registered", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    FaucetAlreadyClaimed:
+      description: FAUCET_ALREADY_CLAIMED — already claimed today (UTC)
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [FAUCET_ALREADY_CLAIMED] } } } }
+          example: { error: { code: FAUCET_ALREADY_CLAIMED, message: "faucet already claimed today (UTC)", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    OrderNotOpen:
+      description: ORDER_NOT_OPEN — already filled, cancelled or rejected (or being filled right now)
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [ORDER_NOT_OPEN] } } } }
+          example: { error: { code: ORDER_NOT_OPEN, message: "order is not open", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    ClientOrderIdTaken:
+      description: CLIENT_ORDER_ID_TAKEN — client_order_id already used by another of your orders (different Idempotency-Key)
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [CLIENT_ORDER_ID_TAKEN] } } } }
+          example: { error: { code: CLIENT_ORDER_ID_TAKEN, message: "client_order_id already used by another of your orders", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    InsufficientFunds:
+      description: INSUFFICIENT_FUNDS — not enough available balance to hold for this order
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [INSUFFICIENT_FUNDS] } } } }
+          example: { error: { code: INSUFFICIENT_FUNDS, message: "not enough available balance", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    Busy:
+      description: BUSY — the engine queue (for the stream, the client limit) is full; retry later
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [BUSY] } } } }
+          example: { error: { code: BUSY, message: "engine busy, retry later", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    Timeout:
+      description: TIMEOUT — the engine did not answer in time (book 2 s, cancel 5 s)
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [TIMEOUT] } } } }
+          example: { error: { code: TIMEOUT, message: "engine did not answer in time", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    Internal:
+      description: INTERNAL — unexpected server error; details are only in the server log, under request_id
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties: { error: { properties: { code: { enum: [INTERNAL] } } } }
+          example: { error: { code: INTERNAL, message: "internal error", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
+    Spec:
+      description: The OpenAPI document
+      content:
+        application/yaml: { schema: { type: string } }
