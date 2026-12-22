@@ -25,6 +25,10 @@ type fakeLedger struct {
 	failN    map[string]int
 	releases []ledger.Release
 	trades   []ledger.Trade
+
+	// For SettleBatch (batch_test.go). SettleBatch 用（batch_test.go）。
+	batches      [][]string
+	beforeCommit func()
 }
 
 func (f *fakeLedger) record(key string) error {

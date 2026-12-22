@@ -73,29 +73,40 @@ replays an Idempotency-Key, restarts the server (the resting order comes back) a
 
 ## Benchmarks
 
-Measured on 2026-12-21 on one laptop: **Apple M4 Pro, 14 cores, 24 GiB RAM**, macOS 27.2.1; MySQL 8.0.46 in
-Docker (OrbStack VM, 14 CPUs, 11.7 GiB; durable commits: `innodb_flush_log_at_trx_commit=1`, `sync_binlog=1`);
-Go 1.26.5; k6 v2.3.0. **k6, the API and MySQL ran on the same machine**, so k6 competes with the system for CPU
-and no request crosses a real network. API built with `go build` (no `-race`), default access log, fresh
-database per run. Raw output: [docs/bench-k6.txt](docs/bench-k6.txt), [docs/bench-engine.txt](docs/bench-engine.txt).
+Measured on 2026-12-21 and 2026-12-22 on one laptop: **Apple M4 Pro, 14 cores, 24 GiB RAM**, macOS 27.2.1;
+MySQL 8.0.46 in Docker (OrbStack VM, 14 CPUs, 11.7 GiB; durable commits: `innodb_flush_log_at_trx_commit=1`,
+`sync_binlog=1`); Go 1.26.5; k6 v2.3.0. **k6, the API and MySQL ran on the same machine**, so k6 competes with
+the system for CPU and no request crosses a real network; other builds were running at the same time, so read
+single numbers as ±10%. API built with `go build` (no `-race`), default access log, fresh database per run.
+Raw output: [docs/bench-k6.txt](docs/bench-k6.txt), [docs/bench-engine.txt](docs/bench-engine.txt).
 
 **HTTP: `POST /v1/orders`** (k6 [`loadtest/orders.js`](loadtest/orders.js), 200 VUs, closed loop, 60 s; 200
 users, one per VU; 1-lot limit orders around 50,000; a fresh Idempotency-Key per request). Latency covers
 validation + one MySQL transaction (hold + order row + outbox) + hand-off to the engine; matching and
-settlement happen after the response.
+settlement happen after the response. **Before** = one settlement transaction per trade (commit `36c0298`);
+**after** = batched settlement + client-side query interpolation (`4afb3ed`). Back-to-back runs, 2026-12-22.
 
-| Scenario | Orders/s | p50 | p95 | p99 | Errors | Recon after |
-|---|---|---|---|---|---|---|
-| `CROSS=0`: bids below, asks above 50,000, nothing trades | 1,818 | 79.81 ms | 278.7 ms | 452.72 ms | 0.00% | ok |
-| default: both sides random in 49,900–50,100, many trades | 957.67 | 155.96 ms | 514.65 ms | 829.5 ms | 73.10% (503 `BUSY`) | ok |
+| Scenario | Orders/s (all) | Accepted (201) in 60 s | 503 `BUSY` | p50 | p95 accepted | Trades settled/s during load | Recon |
+|---|---|---|---|---|---|---|---|
+| `CROSS=0`: nothing trades | 1,765 → **2,345** | 109,776 → 145,065 | 0% → 0% | 82 → 60 ms | 300 → 245 ms | — | ok → ok |
+| default: many trades | 1,093 → 1,020 | 16,000 → **55,663** | 76.4% → **12.0%** | 146 → 61 ms | 212 → **758 ms** | ~10 → **~250** | ok → ok |
+
+(A repeat of the crossing pair gave 15,992 → 52,727 accepted, 77.6% → 11.2% BUSY, ~9 → ~233 trades/s.)
 
 What the numbers say:
-- Without trades, the ceiling is MySQL committing one durable transaction per order, not the engine.
-- With trades, the bottleneck is the **single settler**: one `SettleTrade` transaction per trade, measured at
-  ~120–140 trades/s once the load stopped. When it falls behind, the event and command channels fill, and the API
-  answers 503 `BUSY` and releases the hold (TECH-SPEC §8). The books stayed balanced: recon was clean after
-  6,229 trades and 43,289 rejected orders.
-- The `p(95)<200` threshold in the script is a target; it was not met in either run.
+- **The bottleneck was the single settler**, committing one transaction per trade. Under load it settled only
+  ~10 trades/s (~130/s once the load stopped): each tiny transaction waited for row locks behind ~1,100 req/s of
+  order holds. The event and command channels filled and the API answered 503 `BUSY` (TECH-SPEC §8).
+- **The fix** ([TECH-SPEC §6.4](docs/TECH-SPEC.md), [docs/learn/08](docs/learn/08-batch-settlement.md)): the
+  settler drains whatever events are already queued (up to 256, no timer) and settles them in **one
+  transaction** — same order, same per-trade idempotency keys, locks taken in the global order, replies to
+  cancels only after the commit, and a bad event falls back to one-by-one. Timing single statements then showed
+  round trips, not fsync, dominated (a prepared statement costs two), so the driver now interpolates arguments
+  client-side. Control runs: interpolation alone ≈ 13 trades/s, batching alone ≈ 126/s, both ≈ 250/s.
+- **The cost is honest:** rows stay locked until a batch commits (~1 s for a full batch here), so the p95 of
+  accepted orders rose from ~220 ms to ~770 ms, while the median fell and 3.4× more orders were accepted.
+  BUSY is not zero: the settler still needs ~390 trades/s for this load. Recon was clean after all 8 runs.
+- The `p(95)<200` threshold in the script is a target; it was not met in any run.
 
 **Matching engine** (`BenchmarkPlace`, random limit orders around a mid price, 3 runs each):
 
@@ -154,8 +165,9 @@ docs/                PRD, tech spec, OpenAPI, benchmark output, screenshots, lea
 Built in two days on purpose: a small system that can be explained line by line. Left out, roughly in order
 of value:
 
-- **Faster settlement.** One transaction per trade on one goroutine caps crossing flow at ~120–140 trades/s
-  here. Next: settle a batch of trades per transaction (keeping their order), then split settlement by account.
+- **Even faster settlement.** Batching took settlement from ~10 to ~250 trades/s under load, but heavy
+  crossing flow still needs ~390/s (12% BUSY remains). Next: multi-row INSERTs for entries inside a batch, then
+  split settlement by account so several settlers run in parallel.
 - **WAL for the engine.** Recovery rebuilds the book from MySQL, so a trade matched but not yet settled at a
   crash "never happened" (no money moved, but a user may have seen it). A write-ahead log of engine input fixes that.
 - **Kafka relay for the outbox.** Every money transaction already writes an outbox row; a relay that publishes
@@ -170,8 +182,10 @@ of value:
 
 - [docs/PRD.md](docs/PRD.md): what is built, for whom, and how each feature is accepted.
 - [docs/TECH-SPEC.md](docs/TECH-SPEC.md): how: money model, ledger, locking, engine, failure cases, API.
-- [docs/learn/](docs/learn/): eight learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
-  HTTP with Hertz and database/sql, Next.js + React Query, load testing with k6, CI and Docker), each with exercises.
+- [docs/learn/](docs/learn/): nine learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
+  HTTP with Hertz and database/sql, Next.js + React Query, load testing with k6, CI and Docker, batch
+  settlement), each with exercises.
+- [docs/learn/08-batch-settlement.md](docs/learn/08-batch-settlement.md): how settlement went from ~10 to ~250 trades/s under load — group commit, round trips, draining a channel, the latency price.
 
 The two hardest functions, `ledger.(*Ledger).ReleaseHold` and `engine.(*Book).rest`, were
 written with AI assistance; the owner can explain every line and the design choices behind them.

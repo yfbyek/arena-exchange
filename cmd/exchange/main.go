@@ -171,6 +171,15 @@ func openDB(dsn string) (*sql.DB, error) {
 	}
 	cfg.ParseTime = true
 	cfg.Loc = time.UTC
+	// The driver puts each "?" argument into the SQL text itself, escaped, instead of a server-side
+	// prepared statement. Prepared costs two round trips per statement (PREPARE, then EXECUTE); this
+	// costs one, which roughly doubles how many statements per second one connection can run — the
+	// settler's real limit (TECH-SPEC §6.4, docs/bench-k6.txt). Safe with our utf8mb4 connection; the
+	// driver refuses it for the few multibyte charsets where escaping could be fooled.
+	// 驱动把每个 "?" 参数转义后直接拼进 SQL 文本，而不是用服务端预处理语句。预处理每条语句要两次往返
+	// （PREPARE 再 EXECUTE），这样只要一次，一个连接每秒能跑的语句数大约翻倍——这正是结算的真正瓶颈
+	// （技术方案 §6.4、docs/bench-k6.txt）。我们的连接是 utf8mb4，安全；少数转义可能被绕过的多字节字符集，驱动会直接拒绝。
+	cfg.InterpolateParams = true
 	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
 		return nil, err

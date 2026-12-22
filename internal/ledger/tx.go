@@ -184,9 +184,13 @@ func writeOutbox(ctx context.Context, tx *sql.Tx, typ string, key string, payloa
 	if err != nil {
 		return fmt.Errorf("outbox payload %s: %w", typ, err)
 	}
+	// string(body), not body: with InterpolateParams (cmd/exchange openDB) a []byte argument is sent as
+	// _binary'…', and MySQL refuses binary-charset text for a JSON column (error 3144).
+	// 传 string(body) 而不是 body：开了 InterpolateParams（cmd/exchange 的 openDB）后，[]byte 参数会以 _binary'…' 发送，
+	// MySQL 不接受二进制字符集的文本写进 JSON 列（错误 3144）。
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO outbox (event_id, topic, key_, payload, created_at) VALUES (?, ?, ?, ?, ?)`,
-		ids.NewEventID(), outboxTopic, key, body, nowUTC()); err != nil {
+		ids.NewEventID(), outboxTopic, key, string(body), nowUTC()); err != nil {
 		return fmt.Errorf("insert outbox %s: %w", typ, err)
 	}
 	return nil
