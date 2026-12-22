@@ -3,6 +3,8 @@ package api
 import (
 	"bufio"
 	"context"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -177,8 +179,8 @@ func TestStreamHeartbeat(t *testing.T) {
 // 客户端太多，或者根本没有 hub → 503 BUSY，用普通 JSON 错误格式（不是推送）。
 func TestStreamBusy(t *testing.T) {
 	e := newEnv(t, true)
-	for range testHubConfig.MaxClients {
-		_, _, err := e.hub.Subscribe()
+	for i := range testHubConfig.MaxClients {
+		_, _, err := e.hub.Subscribe(fmt.Sprintf("192.0.2.%d", i))
 		require.NoError(t, err)
 	}
 	code, body := e.do("GET", "/v1/markets/BTC-USDT/stream", "")
@@ -242,4 +244,107 @@ func TestStreamShutdownClosesStreams(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second)
 	for range events { // the body ends: the channel closes 响应体结束：通道关闭
 	}
+}
+
+// slotsInUse reads the hub's slot count. slotsInUse 读取 hub 已占用的名额数。
+func slotsInUse(h *Hub) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.slots
+}
+
+// A second stream from the same IP over PerIP → 503 BUSY (the remote address, not X-Forwarded-For).
+// 同一 IP 超过 PerIP 的第二条推送 → 503 BUSY（看远端地址，不看 X-Forwarded-For）。
+func TestStreamPerIPLimit(t *testing.T) {
+	e := newEnv(t, true)
+	cfg := testHubConfig
+	cfg.PerIP = 1
+	deps := e.deps
+	deps.Hub = NewHub(e.eng, e.l, cfg)
+	_, base := serve(t, deps)
+
+	_, events := openStream(t, base)
+	require.Equal(t, "retry", (<-events).name)
+
+	req, err := http.NewRequest("GET", base+"/v1/markets/BTC-USDT/stream", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Forwarded-For", "203.0.113.9") // a forged header must not help 伪造的头没有用
+	res, err := testClient.Do(req)
+	require.NoError(t, err)
+	defer res.Body.Close()
+	require.Equal(t, 503, res.StatusCode)
+	body, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.Equal(t, "BUSY", decodeError(t, body).Code)
+	require.Contains(t, decodeError(t, body).Message, "your address")
+}
+
+// When the client hangs up, the handler sees ctx cancelled and gives the slot back at once, long before
+// the next heartbeat (a minute here) would have noticed.
+// 客户端挂断时，处理函数看到 ctx 被取消并立刻归还名额，远早于下一次心跳（这里是一分钟）才能发现。
+func TestStreamDisconnectFreesSlot(t *testing.T) {
+	e := newEnv(t, true)
+	_, base := serve(t, e.deps)
+	res, events := openStream(t, base)
+	require.Equal(t, "retry", (<-events).name)
+	require.Equal(t, 1, slotsInUse(e.hub))
+
+	res.Body.Close() // the browser tab closes 浏览器标签页关闭
+	require.Eventually(t, func() bool { return slotsInUse(e.hub) == 0 }, 2*time.Second, 10*time.Millisecond)
+}
+
+// Every stream ends after MaxLifetime (EventSource would reconnect), and its slot is given back.
+// 每条推送在 MaxLifetime 后结束（EventSource 会重连），名额随之归还。
+func TestStreamMaxLifetime(t *testing.T) {
+	e := newEnv(t, true)
+	cfg := testHubConfig
+	cfg.MaxLifetime = 100 * time.Millisecond
+	deps := e.deps
+	deps.Hub = NewHub(e.eng, e.l, cfg) // not running: the stream would stay silent forever 不运行：推送本会一直安静
+	_, base := serve(t, deps)
+	_, events := openStream(t, base)
+
+	ended := make(chan struct{})
+	go func() {
+		for range events { // until the body ends 直到响应体结束
+		}
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream outlived MaxLifetime")
+	}
+	require.Eventually(t, func() bool { return slotsInUse(deps.Hub) == 0 }, 2*time.Second, 10*time.Millisecond)
+}
+
+// A client that connects but never reads: once the kernel buffers are full a write blocks, the write
+// deadline (WriteTimeout) fails it, and the handler gives the slot back instead of hanging forever.
+// 只连接、从不读取的客户端：内核缓冲满了以后写会阻塞，写截止时间（WriteTimeout）让它失败，处理函数归还名额，而不是永远挂着。
+func TestStreamWriteTimeoutCutsOffNonReader(t *testing.T) {
+	e := newEnv(t, true)
+	cfg := testHubConfig
+	cfg.WriteTimeout = 200 * time.Millisecond
+	cfg.Buffer = 64
+	deps := e.deps
+	deps.Hub = NewHub(e.eng, e.l, cfg) // not running: the test feeds frames itself 不运行：测试自己塞帧
+	_, base := serve(t, deps)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("GET /v1/markets/BTC-USDT/stream HTTP/1.1\r\nHost: test\r\n\r\n"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return slotsInUse(deps.Hub) == 1 }, 2*time.Second, 5*time.Millisecond)
+
+	// 64 MB of frames into its channel; the client reads none of it. 往它的通道里塞 64 MB 的帧；客户端一个字节都不读。
+	big := []byte("event: book\ndata: " + strings.Repeat("x", 1<<20) + "\n\n")
+	deps.Hub.mu.Lock()
+	for s := range deps.Hub.clients {
+		for range cfg.Buffer {
+			s.frames <- big
+		}
+	}
+	deps.Hub.mu.Unlock()
+	require.Eventually(t, func() bool { return slotsInUse(deps.Hub) == 0 }, 5*time.Second, 10*time.Millisecond)
 }

@@ -14,6 +14,9 @@ import (
 // which makes every step deterministic. The exchange underneath is real (newEnv: engine + settler + MySQL).
 // 这些测试直接调用 poll 来驱动 hub（Interval 设成一小时，Run 的定时器不会触发），每一步都是确定的。底下的交易所是真的。
 
+// testIP is the remote IP hub tests subscribe from. hub 测试订阅时用的远端 IP。
+const testIP = "192.0.2.1"
+
 const (
 	emptyBookFrame   = "event: book\ndata: {\"bids\":[],\"asks\":[]}\n\n"
 	emptyTradesFrame = "event: trades\ndata: {\"trades\":[]}\n\n"
@@ -22,7 +25,9 @@ const (
 // manualHub builds a hub on e's engine and ledger that only moves when the test calls poll.
 // manualHub 在 e 的引擎和账本上建一个 hub，只有测试调用 poll 时它才动。
 func manualHub(e *env, buffer, maxClients int) *Hub {
-	return NewHub(e.eng, e.l, HubConfig{Interval: time.Hour, Buffer: buffer, MaxClients: maxClients})
+	cfg := testHubConfig
+	cfg.Interval, cfg.Buffer, cfg.MaxClients, cfg.PerIP = time.Hour, buffer, maxClients, maxClients
+	return NewHub(e.eng, e.l, cfg)
 }
 
 // requireNoFrame fails if a frame is waiting for s. requireNoFrame：s 有待收的帧就失败。
@@ -60,7 +65,7 @@ func TestHubSendsStateThenOnlyChanges(t *testing.T) {
 	h := manualHub(e, 8, 10)
 	ctx := context.Background()
 
-	initial, s, err := h.Subscribe()
+	initial, s, err := h.Subscribe(testIP)
 	require.NoError(t, err)
 	require.Empty(t, initial) // nothing polled yet 还没轮询过
 
@@ -77,7 +82,7 @@ func TestHubSendsStateThenOnlyChanges(t *testing.T) {
 	require.NoError(t, h.poll(ctx))
 	requireNoFrame(t, s)
 
-	initial, _, err = h.Subscribe()
+	initial, _, err = h.Subscribe(testIP)
 	require.NoError(t, err)
 	require.Len(t, initial, 2)
 	require.Equal(t, "event: book\ndata: {\"bids\":[[\"40000.00\",\"0.1000\"]],\"asks\":[]}\n\n", string(initial[0]))
@@ -91,7 +96,7 @@ func TestHubTrades(t *testing.T) {
 	h := manualHub(e, 16, 10)
 	ctx := context.Background()
 	require.NoError(t, h.poll(ctx))
-	_, s, err := h.Subscribe()
+	_, s, err := h.Subscribe(testIP)
 	require.NoError(t, err)
 
 	seller, buyer := e.user(), e.user()
@@ -118,7 +123,7 @@ func TestHubTrades(t *testing.T) {
 	// The frame equals GET /trades for the same trades. 帧和 GET /trades 对同样成交的结果一致。
 	code, body := e.do("GET", "/v1/markets/BTC-USDT/trades", "")
 	require.Equal(t, 200, code)
-	initial, _, err := h.Subscribe()
+	initial, _, err := h.Subscribe(testIP)
 	require.NoError(t, err)
 	require.Equal(t, "event: trades\ndata: "+string(body)+"\n\n", string(initial[1]))
 
@@ -138,9 +143,9 @@ func TestHubDropsSlowClient(t *testing.T) {
 	e := newEnv(t, true)
 	h := manualHub(e, 2, 10)
 	ctx := context.Background()
-	_, slow, err := h.Subscribe()
+	_, slow, err := h.Subscribe(testIP)
 	require.NoError(t, err)
-	_, fast, err := h.Subscribe()
+	_, fast, err := h.Subscribe(testIP)
 	require.NoError(t, err)
 
 	require.NoError(t, h.poll(ctx)) // book + trades: both buffers (2) are now full 两个缓冲（2）都满了
@@ -166,15 +171,15 @@ func TestHubDropsSlowClient(t *testing.T) {
 func TestHubMaxClients(t *testing.T) {
 	e := newEnv(t, true)
 	h := manualHub(e, 1, 2)
-	_, a, err := h.Subscribe()
+	_, a, err := h.Subscribe(testIP)
 	require.NoError(t, err)
-	_, _, err = h.Subscribe()
+	_, _, err = h.Subscribe(testIP)
 	require.NoError(t, err)
-	_, _, err = h.Subscribe()
+	_, _, err = h.Subscribe(testIP)
 	require.ErrorIs(t, err, errTooManyStreams)
 	h.Unsubscribe(a)
 	h.Unsubscribe(a) // twice is fine 调两次也没问题
-	_, _, err = h.Subscribe()
+	_, _, err = h.Subscribe(testIP)
 	require.NoError(t, err)
 }
 
@@ -183,7 +188,7 @@ func TestHubMaxClients(t *testing.T) {
 func TestHubRunClosesClientsOnShutdown(t *testing.T) {
 	e := newEnv(t, true)
 	h := NewHub(e.eng, e.l, testHubConfig)
-	_, s, err := h.Subscribe()
+	_, s, err := h.Subscribe(testIP)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -198,6 +203,53 @@ func TestHubRunClosesClientsOnShutdown(t *testing.T) {
 	}
 	for range s.frames { // drain what was buffered; the loop ends because the channel is closed 收完缓冲；通道关闭所以循环会结束
 	}
-	_, _, err = h.Subscribe()
+	_, _, err = h.Subscribe(testIP)
 	require.ErrorIs(t, err, errHubClosed)
+}
+
+// Security review fix: a client the hub dropped still counts against the limits until its handler
+// calls Unsubscribe, so dropping never lets a client that ignores us exceed the cap.
+// 安全审查修复：被 hub 断开的客户端在它的处理函数调用 Unsubscribe 之前仍然计入限制，断开不会让无视我们的客户端突破上限。
+func TestHubDroppedClientKeepsSlotUntilUnsubscribe(t *testing.T) {
+	e := newEnv(t, true)
+	h := manualHub(e, 1, 1)
+	_, s, err := h.Subscribe(testIP)
+	require.NoError(t, err)
+	require.NoError(t, h.poll(context.Background())) // book fills the buffer (1), trades → dropped book 填满缓冲（1），trades → 被断开
+	h.mu.Lock()
+	require.Empty(t, h.clients) // no more broadcasts to it 不再给它广播
+	h.mu.Unlock()
+
+	_, _, err = h.Subscribe("198.51.100.7")
+	require.ErrorIs(t, err, errTooManyStreams) // its slot is still taken 它的名额还占着
+	h.Unsubscribe(s)                           // its handler returns 它的处理函数返回
+	_, _, err = h.Subscribe("198.51.100.7")
+	require.NoError(t, err)
+}
+
+// At most PerIP streams per remote IP; other IPs are unaffected; the per-IP entry is removed at zero.
+// 每个远端 IP 最多 PerIP 条推送；不影响其他 IP；计数归零时删除该 IP 的记录。
+func TestHubPerIPLimit(t *testing.T) {
+	e := newEnv(t, true)
+	h := manualHub(e, 4, 10)
+	h.cfg.PerIP = 2
+	_, a1, err := h.Subscribe(testIP)
+	require.NoError(t, err)
+	_, a2, err := h.Subscribe(testIP)
+	require.NoError(t, err)
+	_, _, err = h.Subscribe(testIP)
+	require.ErrorIs(t, err, errTooManyFromIP)
+	_, b, err := h.Subscribe("198.51.100.7")
+	require.NoError(t, err)
+
+	h.Unsubscribe(a1)
+	_, a3, err := h.Subscribe(testIP)
+	require.NoError(t, err)
+	for _, s := range []*subscriber{a2, a3, b} {
+		h.Unsubscribe(s)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	require.Zero(t, h.slots)
+	require.Empty(t, h.slotsByIP)
 }

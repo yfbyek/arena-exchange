@@ -21,18 +21,33 @@ import (
 // 行情推送第一部分：hub（技术方案 §7.2）。**一个** goroutine 每秒查几次引擎和 MySQL，把变化分发给所有连着的客户端。
 // N 个客户端每个周期也只花一次快照加一次查询，而不是 N 次；引擎和结算完全不知道推送的存在。
 
-// HubConfig tunes the hub. Fields are plain numbers so tests can make it small and fast.
-// HubConfig 是 hub 的参数。都是普通数字，测试可以调小调快。
+// Limits that keep a public, unauthenticated stream from being used to exhaust the server
+// (TECH-SPEC §7.2 "Abuse limits"). 让公开、无需登录的推送不能被用来耗尽服务器的限制（技术方案 §7.2「防滥用限制」）。
+const (
+	maxStreams         = 1000             // concurrent streams in total 总并发推送数
+	maxStreamsPerIP    = 5                // concurrent streams per remote IP 每个远端 IP 的并发推送数
+	streamMaxLifetime  = 30 * time.Minute // then the server ends it; EventSource reconnects 到时服务器结束它；EventSource 会重连
+	streamWriteTimeout = 10 * time.Second // one write may block this long, then the client is cut off 一次写最多阻塞这么久，然后断开客户端
+)
+
+// HubConfig tunes the hub and its streams. Fields are plain numbers so tests can make them small and fast.
+// HubConfig 是 hub 和推送的参数。都是普通数字，测试可以调小调快。
 type HubConfig struct {
-	Interval   time.Duration // how often to look for changes 多久检查一次变化
-	Buffer     int           // frames a client may fall behind before it is dropped 客户端最多落后几帧，再多就断开它
-	MaxClients int           // more concurrent streams → 503 BUSY 同时连接超过这个数 → 503 BUSY
-	Heartbeat  time.Duration // an idle stream sends ": ping" this often 空闲的推送每隔这么久发一次 ": ping"
+	Interval     time.Duration // how often to look for changes 多久检查一次变化
+	Buffer       int           // frames a client may fall behind before it is dropped 客户端最多落后几帧，再多就断开它
+	MaxClients   int           // more concurrent streams → 503 BUSY 同时连接超过这个数 → 503 BUSY
+	PerIP        int           // more concurrent streams from one IP → 503 BUSY 同一 IP 超过这个数 → 503 BUSY
+	Heartbeat    time.Duration // an idle stream sends ": ping" this often 空闲的推送每隔这么久发一次 ": ping"
+	MaxLifetime  time.Duration // a stream is ended after this long 推送最长持续这么久
+	WriteTimeout time.Duration // deadline for each write to a client 每次写客户端的截止时间
 }
 
 // DefaultHubConfig: 200 ms keeps the page within ~0.2 s of the engine for 5 snapshots/s, whatever the
 // number of viewers. DefaultHubConfig：200 毫秒让页面和引擎的差距在约 0.2 秒内，每秒 5 次快照，与观看人数无关。
-var DefaultHubConfig = HubConfig{Interval: 200 * time.Millisecond, Buffer: 64, MaxClients: 1000, Heartbeat: 15 * time.Second}
+var DefaultHubConfig = HubConfig{
+	Interval: 200 * time.Millisecond, Buffer: 64, MaxClients: maxStreams, PerIP: maxStreamsPerIP,
+	Heartbeat: 15 * time.Second, MaxLifetime: streamMaxLifetime, WriteTimeout: streamWriteTimeout,
+}
 
 const (
 	snapshotWait  = time.Second // how long a tick waits for the engine's snapshot 每个周期等引擎快照多久
@@ -41,18 +56,21 @@ const (
 	tradesPerPoll = 100         // max new trades read per tick; the rest come next tick 每个周期最多读多少条新成交，剩下的下个周期再读
 )
 
-// Errors Subscribe can return; the handler answers both with 503 BUSY.
+// Errors Subscribe can return; the handler answers all of them with 503 BUSY.
 // Subscribe 可能返回的错误；处理函数都回 503 BUSY。
 var (
 	errTooManyStreams = errors.New("too many market stream clients, retry later")
+	errTooManyFromIP  = errors.New("too many market streams from your address, close one first")
 	errHubClosed      = errors.New("market stream is shutting down")
 )
 
 // subscriber is one connected client. frames is buffered; the hub never blocks on it, and closes it when
-// it drops the client (too slow) or shuts down.
-// subscriber 是一个连着的客户端。frames 有缓冲；hub 从不阻塞在它上面，断开客户端（太慢）或关闭时会关掉它。
+// it drops the client (too slow) or shuts down. ip and released belong to the slot accounting.
+// subscriber 是一个连着的客户端。frames 有缓冲；hub 从不阻塞在它上面，断开客户端（太慢）或关闭时会关掉它。ip 和 released 用于名额计数。
 type subscriber struct {
-	frames chan []byte
+	frames   chan []byte
+	ip       string // remote IP, for the per-IP limit 远端 IP，用于每 IP 限制
+	released bool   // its slot was given back (guarded by Hub.mu) 名额已归还（由 Hub.mu 保护）
 }
 
 // Hub owns the latest market state and the set of clients. Build it with NewHub, start Run in its own
@@ -68,8 +86,14 @@ type Hub struct {
 	tradesLoaded bool  // the first query (latest 50) is done 第一次查询（最近 50 条）已完成
 	failing      bool  // last poll failed (log only on change) 上次轮询失败（只在状态变化时记日志）
 
-	mu          sync.Mutex // guards everything below 保护下面所有字段
-	clients     map[*subscriber]struct{}
+	mu sync.Mutex // guards everything below 保护下面所有字段
+	// clients get broadcasts; a dropped client leaves this map at once. 收广播的客户端；被断开的客户端立刻离开这个 map。
+	clients map[*subscriber]struct{}
+	// Slots are counted from Subscribe until the handler calls Unsubscribe, NOT until drop: a dropped
+	// client may still hold its connection for a moment, and must keep counting against the limits.
+	// 名额从 Subscribe 算到处理函数调用 Unsubscribe，**不是**到 drop：被断开的客户端可能还占着连接一会儿，必须继续计入限制。
+	slots       int
+	slotsByIP   map[string]int
 	bookFrame   []byte            // last `book` frame sent; nil until the first snapshot 最近发出的 book 帧
 	recent      []marketTradeJSON // latest trades, newest first, ≤ streamRecent 最近成交，最新在前
 	tradesFrame []byte            // `trades` frame of recent, for new clients; nil until loaded 给新客户端的 trades 帧
@@ -78,7 +102,7 @@ type Hub struct {
 
 // NewHub builds a hub; nothing runs until Run. NewHub 创建 hub；调用 Run 之前什么都不跑。
 func NewHub(eng *engine.Engine, l *ledger.Ledger, cfg HubConfig) *Hub {
-	return &Hub{eng: eng, ledger: l, cfg: cfg, clients: map[*subscriber]struct{}{}}
+	return &Hub{eng: eng, ledger: l, cfg: cfg, clients: map[*subscriber]struct{}{}, slotsByIP: map[string]int{}}
 }
 
 // sseFrame encodes one Server-Sent Event: "event: <name>\ndata: <json>\n\n". json.Marshal never emits a
@@ -92,21 +116,27 @@ func sseFrame(event string, v any) ([]byte, error) {
 	return fmt.Appendf(nil, "event: %s\ndata: %s\n\n", event, data), nil
 }
 
-// Subscribe registers a client. It returns the frames that describe the current state (send them first)
-// and the subscriber whose channel carries every later change. Both happen under one lock, so a change
-// is either already in the initial frames or arrives on the channel: never lost, never doubled.
-// Subscribe 登记一个客户端。返回描述当前状态的帧（先发它们），以及之后每次变化都会送达的订阅者。
-// 两件事在同一把锁里完成，所以一次变化要么已经在初始帧里，要么会从通道送来：不丢、不重。
-func (h *Hub) Subscribe() ([][]byte, *subscriber, error) {
+// Subscribe registers a client from ip and takes one slot, which the caller MUST give back with
+// Unsubscribe (defer it). It returns the frames that describe the current state (send them first) and the
+// subscriber whose channel carries every later change. Both happen under one lock, so a change is either
+// already in the initial frames or arrives on the channel: never lost, never doubled.
+// Subscribe 登记一个来自 ip 的客户端并占用一个名额，调用方**必须**用 Unsubscribe 归还（用 defer）。返回描述当前状态的帧（先发它们），
+// 以及之后每次变化都会送达的订阅者。两件事在同一把锁里完成，所以一次变化要么已经在初始帧里，要么会从通道送来：不丢、不重。
+func (h *Hub) Subscribe(ip string) ([][]byte, *subscriber, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return nil, nil, errHubClosed
 	}
-	if len(h.clients) >= h.cfg.MaxClients {
+	if h.slots >= h.cfg.MaxClients {
 		return nil, nil, errTooManyStreams
 	}
-	s := &subscriber{frames: make(chan []byte, h.cfg.Buffer)}
+	if h.slotsByIP[ip] >= h.cfg.PerIP {
+		return nil, nil, errTooManyFromIP
+	}
+	h.slots++
+	h.slotsByIP[ip]++
+	s := &subscriber{frames: make(chan []byte, h.cfg.Buffer), ip: ip}
 	h.clients[s] = struct{}{}
 	var initial [][]byte
 	for _, f := range [][]byte{h.bookFrame, h.tradesFrame} {
@@ -117,17 +147,28 @@ func (h *Hub) Subscribe() ([][]byte, *subscriber, error) {
 	return initial, s, nil
 }
 
-// Unsubscribe removes a client that is leaving. Safe to call after the hub already dropped it.
-// Unsubscribe 移除要离开的客户端。hub 已经把它断开之后再调用也安全。
+// Unsubscribe is called once the client's handler is finished with the connection: it stops broadcasts
+// (if the hub hadn't dropped it already) and gives the slot back. Calling it twice is harmless.
+// Unsubscribe 在客户端的处理函数用完连接后调用：停止广播（如果 hub 还没断开它）并归还名额。调两次也无害。
 func (h *Hub) Unsubscribe(s *subscriber) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.drop(s)
+	if s.released {
+		return
+	}
+	s.released = true
+	h.slots--
+	if h.slotsByIP[s.ip]--; h.slotsByIP[s.ip] == 0 {
+		delete(h.slotsByIP, s.ip) // keep the map from growing forever 防止 map 无限增长
+	}
 }
 
-// drop removes s and closes its channel, which ends its handler. Caller holds h.mu.
-// The map check makes it idempotent: a channel must never be closed twice (that panics).
-// drop 移除 s 并关闭它的通道，它的处理函数随之结束。调用方持有 h.mu。先查 map 保证只关一次：通道关两次会 panic。
+// drop stops broadcasts to s and closes its channel, which tells its handler to return. The slot stays
+// taken until that handler calls Unsubscribe. Caller holds h.mu. The map check makes it idempotent: a
+// channel must never be closed twice (that panics).
+// drop 停止给 s 广播并关闭它的通道，通知它的处理函数返回。名额要等那个处理函数调用 Unsubscribe 才归还。调用方持有 h.mu。
+// 先查 map 保证只关一次：通道关两次会 panic。
 func (h *Hub) drop(s *subscriber) {
 	if _, ok := h.clients[s]; ok {
 		delete(h.clients, s)

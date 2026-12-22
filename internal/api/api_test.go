@@ -37,7 +37,8 @@ type env struct {
 }
 
 // testHubConfig: fast ticks so stream tests don't wait; a small client limit. 周期很短，推送测试不用久等；客户端上限很小。
-var testHubConfig = HubConfig{Interval: 20 * time.Millisecond, Buffer: 16, MaxClients: 4, Heartbeat: time.Minute}
+var testHubConfig = HubConfig{Interval: 20 * time.Millisecond, Buffer: 16, MaxClients: 4, PerIP: 4,
+	Heartbeat: time.Minute, MaxLifetime: time.Hour, WriteTimeout: 2 * time.Second}
 
 // newEnv starts engine + settler (unless run is false: then the engine is built with zero-size
 // buffers and never runs, so every TrySubmit fails — the BUSY case).

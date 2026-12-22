@@ -270,7 +270,9 @@ paths:
           event, newest first. Merge by `id`; on connect you get the latest 50 again.
 
         A client too slow to keep up is disconnected; EventSource reconnects and gets the full state again.
-        The stream also ends on server shutdown. 503 BUSY when the server already has 1,000 streams.
+        The stream also ends after 30 minutes (EventSource reconnects) and on server shutdown.
+        Limits (the stream is public): 503 BUSY when the server already has 1,000 streams or your IP address
+        (the TCP peer; forwarded-for headers are ignored) already has 5.
       security: []
       responses:
         "200":
@@ -576,7 +578,7 @@ components:
               - properties: { error: { properties: { code: { enum: [INSUFFICIENT_FUNDS] } } } }
           example: { error: { code: INSUFFICIENT_FUNDS, message: "not enough available balance", request_id: 01JFZQ8X3K9V2B7N4M6C5T1RDA } }
     Busy:
-      description: BUSY — the engine queue (for the stream, the client limit) is full; retry later
+      description: BUSY — the engine queue is full (for the stream, the total or per-IP stream limit); retry later
       content:
         application/json:
           schema:

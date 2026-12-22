@@ -232,8 +232,8 @@ func (k *contract) checkStream(e *env) {
 	k.check("GET", "/v1/markets/BTC-USDT/stream", res.StatusCode, res.Header.Get("Content-Type"), []byte(text.String()))
 
 	var subs []*subscriber
-	for range testHubConfig.MaxClients - 1 { // the open stream already holds one slot 打开的推送已经占了一个名额
-		_, s, err := e.hub.Subscribe()
+	for i := range testHubConfig.MaxClients - 1 { // the open stream already holds one slot 打开的推送已经占了一个名额
+		_, s, err := e.hub.Subscribe(fmt.Sprintf("192.0.2.%d", i))
 		require.NoError(t, err)
 		subs = append(subs, s)
 	}

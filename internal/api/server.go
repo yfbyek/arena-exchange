@@ -39,7 +39,13 @@ func NewServer(addr string, deps Deps, opts ...config.Option) *server.Hertz {
 	}
 	a := &handlers{Deps: deps}
 
-	h := server.Default(append([]config.Option{server.WithHostPorts(addr)}, opts...)...)
+	// SenseClientDisconnection: cancel a handler's ctx when its client hangs up (like net/http does), so a
+	// market stream frees its slot at once. Other handlers already stop on ctx: a cancelled order
+	// transaction rolls back, and the client can retry with the same Idempotency-Key.
+	// SenseClientDisconnection：客户端断开时取消处理函数的 ctx（和 net/http 一样），行情推送就能立刻归还名额。
+	// 其他处理函数本来就会在 ctx 取消时停下：被取消的下单事务会回滚，客户端可以用同一个幂等键重试。
+	base := []config.Option{server.WithHostPorts(addr), server.WithSenseClientDisconnection(true)}
+	h := server.Default(append(base, opts...)...)
 	h.Use(RequestID(), AccessLog())
 
 	// Docs at the root, where people look first: /docs is the interactive page, /openapi.yaml the raw
