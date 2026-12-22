@@ -3,6 +3,7 @@
 // TanStack Query 的 hook：所有读取每秒轮询一次，所有写操作完成后刷新受影响的数据（TECH-SPEC §10，learn/05 §7）。
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api, retryPlaceOrder } from "./api";
+import { useStreamConnected } from "./stream";
 import type { Id, PlaceOrderInput } from "./types";
 
 // Poll every second (TECH-SPEC §10). Paused automatically while the tab is hidden.
@@ -10,10 +11,16 @@ import type { Id, PlaceOrderInput } from "./types";
 const POLL = { refetchInterval: 1000 } as const;
 
 /**
- * Order book: public, so it polls even before you have a key. queryKey ["book"].
- * 订单簿：公开接口，没有 key 也轮询。
+ * Order book: public, so it polls even before you have a key. queryKey ["book"]. While the market stream
+ * is open (lib/stream.ts) it writes every change into this cache, so we only poll every 10 s as a safety
+ * net; when the stream is down (or in mock mode) we poll every second as before.
+ * 订单簿：公开接口，没有 key 也轮询。行情推送连着时（lib/stream.ts），每次变化都直接写进这个缓存，所以只每 10 秒轮询一次兜底；
+ * 推送断开（或 mock 模式）时照旧每秒轮询。
  */
-export const useBook = () => useQuery({ queryKey: ["book"], queryFn: () => api.book(10), ...POLL });
+export function useBook() {
+  const streaming = useStreamConnected();
+  return useQuery({ queryKey: ["book"], queryFn: () => api.book(10), refetchInterval: streaming ? 10_000 : 1000 });
+}
 
 // The apiKey is part of each private queryKey, so a new user never sees the previous user's cache;
 // `enabled` waits for a key instead of firing requests that would just 401.

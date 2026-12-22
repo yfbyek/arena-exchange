@@ -20,7 +20,7 @@ the 0.1% fee taken from the USDT received.*
 One Go process with clear package boundaries (TECH-SPEC §1). Each package could become its own service later.
 
 ```
- Browser (Next.js /trade, polls every 1 s)
+ Browser (Next.js /trade: live book + trades over SSE, polling as fallback)
         │  REST JSON  /api/*  ──(Next dev rewrite)──►  :8080/v1/*
         ▼
  ┌─────────────────────────── cmd/exchange (one Go process) ───────────────────────────┐
@@ -136,8 +136,14 @@ make e2e                               # builds and starts its own server on :18
 Open `/trade` in a normal and a private window to get two users: register, press Faucet (10,000 USDT + 1 BTC,
 once per UTC day) and cross a buy against a sell. `NEXT_PUBLIC_MOCK=1 make web` runs the page against an
 in-memory mock without Go or MySQL. Other targets: `make recon` (reconciliation report), `make loadtest`
-(k6 against `make run`; then `make recon`), `make lint`, `make help`. The API is described in
-[docs/openapi.yaml](docs/openapi.yaml) and served at `/v1/docs`.
+(k6 against `make run`; then `make recon`), `make lint`, `make help`.
+
+**API docs and live data.** [docs/openapi.yaml](docs/openapi.yaml) is the single source of truth: interactive
+docs at http://127.0.0.1:8080/docs (raw YAML at `/openapi.yaml` and `/v1/docs`), a contract test checks every
+response against it, and the web's TypeScript types are generated from it (`cd web && pnpm gen:api`).
+`curl -N http://127.0.0.1:8080/v1/markets/BTC-USDT/stream` shows the public Server-Sent Events stream the
+page uses (book and trades, TECH-SPEC §7.2). It is limited to 5 streams per TCP peer; `TRUSTED_PROXIES`
+(see `.env.example`) exempts a proxy such as the web container, and `X-Forwarded-For` is never trusted.
 
 ## Project layout
 
@@ -172,7 +178,7 @@ of value:
   crash "never happened" (no money moved, but a user may have seen it). A write-ahead log of engine input fixes that.
 - **Kafka relay for the outbox.** Every money transaction already writes an outbox row; a relay that publishes
   them is additive, with no change to money code.
-- **WebSocket push** instead of polling every second.
+- **Private push** (my orders and balances) over the market stream; today only public market data is pushed.
 - **Sharded engine:** one engine goroutine per market once there is more than one pair.
 - From the PRD's out-of-scope list: Redis, ClickHouse, games, a risk service, admin UI, Kubernetes, real
   market data, i18n, charts, passwords/sessions, market/IOC/post-only orders, more pairs; also a migration tool
@@ -182,9 +188,9 @@ of value:
 
 - [docs/PRD.md](docs/PRD.md): what is built, for whom, and how each feature is accepted.
 - [docs/TECH-SPEC.md](docs/TECH-SPEC.md): how: money model, ledger, locking, engine, failure cases, API.
-- [docs/learn/](docs/learn/): nine learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
+- [docs/learn/](docs/learn/): ten learning chapters (tools, Go, SQL/MySQL, goroutines and channels,
   HTTP with Hertz and database/sql, Next.js + React Query, load testing with k6, CI and Docker, batch
-  settlement), each with exercises.
+  settlement, SSE and OpenAPI contracts), each with exercises.
 - [docs/learn/08-batch-settlement.md](docs/learn/08-batch-settlement.md): how settlement went from ~10 to ~250 trades/s under load — group commit, round trips, draining a channel, the latency price.
 
 The two hardest functions, `ledger.(*Ledger).ReleaseHold` and `engine.(*Book).rest`, were

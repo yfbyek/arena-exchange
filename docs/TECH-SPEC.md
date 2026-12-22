@@ -14,8 +14,8 @@ Related: [PRD.md](PRD.md) (what & why) · [SPEC.md](SPEC.md) (full vision) · [G
 ## 1. Architecture 架构
 
 ```
- Browser (Next.js /trade, polls every 1s 每秒轮询)
-        │  REST JSON  /api/* ──(Next dev proxy 开发代理)──► :8080/v1/*
+ Browser (Next.js /trade: SSE stream for book + trades, polling for the rest 推送订单簿和成交，其余轮询)
+        │  REST JSON + SSE  /api/* ──(Next proxy 代理)──► :8080/v1/*
         ▼
  ┌──────────────────────────── cmd/exchange (one Go process 单个 Go 进程) ───────────────────────────┐
  │                                                                                                   │
@@ -382,7 +382,9 @@ A trade was ~26 statements ≈ 4.7 ms + 1.3 ms commit, so on an idle database ba
 
 ## 7. API 接口
 
-Base `http://localhost:8080/v1`. Auth header `X-API-Key` (except register, book, docs). Mutations need `Idempotency-Key` where noted.
+### 7.1 Endpoints and errors 接口和错误
+
+Base `http://localhost:8080/v1`. Auth header `X-API-Key` (except register, the three market routes and docs). Mutations need `Idempotency-Key` where noted.
 
 | Method | Path | Body / query | 200/201 response |
 |---|---|---|---|
@@ -394,8 +396,11 @@ Base `http://localhost:8080/v1`. Auth header `X-API-Key` (except register, book,
 | GET | `/orders?status=open` | — | `[order…]` |
 | GET | `/trades/mine?limit=50` | — | `[{"id","side","price","qty","fee","created_at"}…]` |
 | GET | `/markets/BTC-USDT/book?depth=10` | — | `{"bids":[["50000.00","0.5000"]],"asks":[…]}` |
+| GET | `/markets/BTC-USDT/trades?limit=50` | public, limit 1..100 公开 | `{"trades":[{"id","price","qty","time"}…]}` newest first, settled only 最新在前，只含已结算 |
+| GET | `/markets/BTC-USDT/stream` | public, Server-Sent Events (§7.2) 公开，SSE | `text/event-stream`: `book` and `trades` events + `: ping` |
 | GET | `/admin/reconciliation` | header `X-Admin-Key` | `{"ok":true,"mismatches":[]}` |
-| GET | `/docs` | — | `openapi.yaml` (hand-written) |
+| GET | `/docs` | — | `openapi.yaml` (hand-written; the healthcheck and e2e poll it 健康检查和 e2e 用它) |
+| GET | `/docs`, `/openapi.yaml` **at the root** 根路径 | — | interactive docs page (Scalar) and the raw spec (§7.3) 交互式文档页和原始规范 |
 
 IDs are returned as **strings** (int64 > 2^53 breaks JS). ID 用字符串返回，int64 太大 JS 会丢精度。
 
@@ -413,11 +418,117 @@ IDs are returned as **strings** (int64 > 2^53 breaks JS). ID 用字符串返回�
 | `ORDER_NOT_FOUND` | 404 | not yours or doesn't exist 不存在或不是你的 |
 | `EMAIL_TAKEN` / `FAUCET_ALREADY_CLAIMED` / `ORDER_NOT_OPEN` / `CLIENT_ORDER_ID_TAKEN` | 409 | conflict 冲突（`CLIENT_ORDER_ID_TAKEN`: same client_order_id with a different Idempotency-Key 同一 client_order_id 配了不同幂等键） |
 | `INSUFFICIENT_FUNDS` | 422 | not enough available 可用余额不足 |
-| `BUSY` | 503 | engine queue full, retry later (§8) 引擎队列满，稍后重试 |
+| `BUSY` | 503 | engine queue full, retry later (§8); for the stream: a stream limit is reached (§7.2) 引擎队列满，稍后重试；推送：达到连接上限 |
 | `TIMEOUT` | 504 | engine/settler didn't answer in time (cancel 5s, book 2s) 超时 |
 | `INTERNAL` | 500 | anything else (logged with request_id) 其他，按 request_id 查日志 |
 
 Middleware order 中间件顺序: request ID → access log (redacts `X-API-Key`, `X-Admin-Key`; no bodies on `/auth/*`) → auth → handler.
+
+### 7.2 Market stream (SSE) 行情推送
+
+`GET /v1/markets/BTC-USDT/stream` pushes the book and new trades to the browser instead of every tab polling
+every second. Code: `internal/api/hub.go` (fan-out), `internal/api/stream.go` (HTTP handler), `internal/api/proxies.go`
+(who the client is). 把订单簿和新成交推给浏览器，而不是每个标签页每秒轮询。
+
+```
+ one hub goroutine 一个 hub goroutine                 many stream handlers 很多推送处理函数
+ every 200 ms 每 200 毫秒:                             ┌─► chan (buffer 64) ─► write "event: book…" ─► browser
+   SnapshotCmd{Depth:10} ──► engine                    ├─► chan ──► …
+   SELECT … FROM trades WHERE id > lastID ──► MySQL    └─► chan ──► …
+   changed? encode ONE frame ──► broadcast (never blocks; full buffer → drop that client)
+```
+
+- **Wire format 格式:** on connect `retry: 1000`, then the current state (`event: book` = exactly the JSON of
+  `GET /book?depth=10`; `event: trades` = `{"trades":[…latest 50…]}`), then an event only when something changed, and
+  `: ping` every 15 s. 连上先发 retry 和当前状态，之后只在有变化时发事件，每 15 秒一行心跳注释。
+- **One poller, not N 一个轮询者，不是 N 个:** one engine snapshot and one MySQL query per tick whatever the number of viewers;
+  each change is JSON-encoded once and the same bytes go to every client. The engine and settler know nothing about
+  streaming (no hook in the settler). 无论多少人看，每周期一次快照、一次查询；每次变化只编码一次。引擎和结算不知道推送。
+- **Only settled trades 只推已结算成交:** `id > lastID` on the trades table, oldest first, 100 per tick. Correct because trade
+  IDs grow in commit order (one settler, engine order). 成交号按提交顺序递增，所以不会漏。
+- **Slow clients 慢客户端:** a full per-client buffer means the client is dropped (its channel closed): never waited for (one
+  slow phone must not stall everybody), never skipped (a gap in trades would be wrong). EventSource reconnects and gets the
+  full state. 缓冲满了就断开：不等、不跳帧；浏览器自动重连拿完整状态。
+- **Shutdown 关闭:** a stream never ends by itself and Hertz's graceful shutdown waits up to 5 s for running handlers, so
+  `main` stops the hub in an `OnShutdown` hook; the hub closes every client channel and the handlers return (measured: the
+  server exited 0.07 s after SIGTERM with 3 open streams). 关闭时先停 hub，所有推送立即结束。
+- **Our own ~60 lines, not hertz-contrib/sse 自己写:** SSE is plain text over a chunked response; `HijackWriter` + `Flush` is all
+  it needs, one dependency fewer, every byte visible. Hertz's 3-min `ReadTimeout` applies only while reading a request and
+  there is no write timeout by default, so long streams are not cut (a stream stayed open > 70 min in a manual test).
+- **Proxies 代理:** `Cache-Control: no-cache, no-transform` (compression must not buffer it), `X-Accel-Buffering: no`,
+  `Connection: close`. Verified unbuffered through the Next dev rewrite and the standalone build (events ≤ 0.2 s after the
+  order). 已验证经 Next 代理（dev 和 standalone）不被缓冲。
+
+**Abuse limits 防滥用限制** (the stream is public and long-lived, so one client must not exhaust the server; security
+review 12-22) 推送公开且长连接，一个客户端不能耗尽服务器（12-22 安全审查）:
+
+| Limit 限制 | Value | Why 为什么 |
+|---|---|---|
+| total streams 总数 | 1,000 → 503 `BUSY` | each stream is a goroutine + a socket 每条一个 goroutine 加一个连接 |
+| per TCP peer IP 每个 TCP 对端 IP | 5 → 503 `BUSY` (trusted proxies exempt 受信任代理豁免) | one client can't take all 1,000 一个客户端占不满 |
+| slot accounting 名额计数 | from `Subscribe` until the handler returns 从订阅到处理函数返回 | a dropped client still holding its socket keeps counting 被断开但还占着连接的继续计数 |
+| write deadline 写截止 | 10 s per write 每次写 | a client that never reads can't pin a handler 不读的客户端占不住处理函数 |
+| lifetime 寿命 | 30 min, then EventSource reconnects 然后自动重连 | every slot is re-checked against the limits 名额定期重新过一遍限制 |
+| disconnect 断开 | Hertz `SenseClientDisconnection` cancels ctx 取消 ctx | the slot is freed at once, not at the next heartbeat 名额立即归还 |
+
+**Who is "the client IP" 客户端 IP 是谁** (`proxies.go`): always the **TCP peer**, the one address a client cannot fake.
+`X-Forwarded-For` is never read, and neither is Hertz's `c.ClientIP()` (it believes forwarded headers from anyone). An
+empty or unparsable peer goes into one shared `unknown` bucket that is capped like any IP: the limit fails closed, it is
+never skipped by accident.
+永远按 **TCP 对端**算，这是客户端唯一伪造不了的地址。从不读 X-Forwarded-For，也不用 Hertz 的 c.ClientIP()（它对谁都相信转发头）。
+空的或解析不了的对端归入一个共享的 unknown 桶，和任何 IP 一样受限：限制是收紧的，不会意外被跳过。
+
+Why not `X-Forwarded-For` from a trusted proxy? Walking it from the right is only safe when the proxy **appends** the real
+socket address of its client. Evidence (12-22, Next 16.5.3, both `pnpm dev` and the standalone server, API replaced by a
+header dump): a request to `/api/markets/BTC-USDT/trades` sent with `X-Forwarded-For: 6.6.6.6` reached the API with exactly
+`x-forwarded-for: 6.6.6.6` plus `x-forwarded-host`; without the header, the API got no `X-Forwarded-For` at all. So Next
+passes the browser's value through and appends nothing: the right-most hop is browser-controlled.
+为什么受信任的代理发来的 X-Forwarded-For 也不读？从右往左读只有在代理会**追加**它客户端的真实连接地址时才安全。证据（12-22，Next 16.5.3，
+`pnpm dev` 和 standalone 都测了，接口换成打印请求头的程序）：带 `X-Forwarded-For: 6.6.6.6` 请求 `/api/markets/BTC-USDT/trades`，接口收到的
+正好是 `x-forwarded-for: 6.6.6.6` 加 `x-forwarded-host`；不带这个头时，接口收不到任何 X-Forwarded-For。所以 Next 原样转发浏览器写的值、什么都不追加：
+最右边的地址由浏览器决定。
+
+What `TRUSTED_PROXIES` does instead (comma-separated IPs/CIDRs, default empty): a stream whose TCP peer is listed skips the
+**per-IP** cap, because every user behind that proxy has the proxy's address; the global cap, write deadline and lifetime
+still apply. Compose lists the web container's fixed address 172.29.40.10 on the `edge` network, so browsers using
+`make demo` are not squeezed into 5 streams in total.
+TRUSTED_PROXIES 的作用（逗号分隔的 IP/CIDR，默认为空）：TCP 对端在列表里的推送跳过**每 IP** 限制，因为那个代理后面所有用户的地址都是代理的地址；
+总数、写截止、寿命照样生效。compose 写的是 web 容器在 edge 网络上的固定地址 172.29.40.10，所以 `make demo` 的浏览器不会被挤在一共 5 条里。
+
+- Trade-off 取舍: behind our Next proxy there is **no per-user limit**, only the global 1,000. In production, per-client
+  limits belong at the edge (reverse proxy / CDN rate limits, or an nginx in front that sets `X-Forwarded-For` from
+  `$remote_addr` and talks to the API directly). Making Next append the browser IP would need a custom server; out of scope.
+  在我们的 Next 代理后面**没有按用户的限制**，只有总数 1,000。生产环境按客户端的限制应放在边缘（反向代理 / CDN 限流，或者在前面放一个按 `$remote_addr`
+  设置 X-Forwarded-For 并直连接口的 nginx）。要让 Next 追加浏览器 IP 需要自定义服务器，超出范围。
+- Direct clients (curl, scripts hitting the API port) are fully limited: 5 per IP, whatever headers they send.
+  直连接口的客户端完全受限：每 IP 5 条，发什么头都没用。
+- Loopback is **not** exempt by default, although the API binds 127.0.0.1 by default: the default must be safe for any
+  `HTTP_ADDR`, and any local process could then open 1,000 streams. Locally all `pnpm dev` tabs share 127.0.0.1 → 5
+  streams; extra tabs fall back to 1 s polling. Set `TRUSTED_PROXIES=127.0.0.1,::1` if you want more.
+  默认不豁免回环地址，尽管接口默认只绑 127.0.0.1：默认值要对任何 HTTP_ADDR 都安全，否则本机任何进程都能开 1,000 条。本地所有 pnpm dev 标签页共用 5 条，多出的退回每秒轮询。
+- The stream stays public (no API key) on purpose: it carries only public market data, like `GET /book`.
+  `SenseClientDisconnection` applies to every handler (as in Go's net/http): a client that hangs up mid-order cancels the
+  transaction, which rolls back, and a retry with the same Idempotency-Key is still safe.
+  推送保持公开，因为只有公开行情。SenseClientDisconnection 对所有处理函数生效：下单途中断开会让事务回滚，用同一幂等键重试仍然安全。
+
+### 7.3 OpenAPI: interactive docs, contract test, generated types 交互式文档、契约测试、生成类型
+
+`docs/openapi.yaml` is the **single source of truth** for the API; three things keep code and spec from drifting apart.
+`docs/openapi.yaml` 是接口的**唯一来源**；下面三件事保证代码和规范不会各说各话。
+
+1. **Interactive docs 交互式文档:** `GET /docs` is `docs/openapi.html`: Scalar (pinned version, Subresource Integrity hash)
+   renders `/openapi.yaml` from the same origin, so "Try it" calls this server without CORS. 固定版本加 SRI 校验，同源调用。
+2. **Contract test 契约测试** (`internal/api/contract_test.go`): loads the embedded spec with kin-openapi, `doc.Validate`s it
+   (bad `$ref`s, examples that don't match their schema), drives every endpoint through success and main error cases —
+   including BUSY, TIMEOUT, INTERNAL (closed DB pool) and the stream — and checks each response with
+   `openapi3filter.ValidateResponse` (status must be listed, Content-Type, body schema with `additionalProperties: false`
+   and `Error.code` narrowed per status). It also fails if a Hertz route is missing from the spec or a spec operation was
+   never exercised. 规范自身校验；每个接口的成功和主要错误情况；每个响应按规范校验；路由和规范必须一一对应。
+3. **Generated TS types 生成 TS 类型:** `cd web && pnpm gen:api` (openapi-typescript, pinned) writes `web/lib/api-types.ts`;
+   `web/lib/types.ts` only re-exports names from it. CI regenerates and fails on `git diff`. 前端类型由规范生成，CI 检查是否过期。
+
+**Why 为什么:** a hand-written spec is readable and reviewable, but it rots unless something checks it; the contract test
+checks the server, generated types check the client at compile time. 手写规范好读好审，但没人检查就会过时；契约测试管服务端，生成类型在编译期管前端。
 
 ---
 
@@ -455,6 +566,11 @@ Graceful shutdown: stop HTTP → close engine input → drain settler → close 
 - `next.config` rewrites `/api/:path*` → `http://localhost:8080/v1/:path*` (no CORS needed in dev). 用 rewrite 代理，开发时不用处理 CORS。
 - `lib/api.ts`: one `fetch` wrapper — adds `X-API-Key` from localStorage, a fresh `crypto.randomUUID()` as `Idempotency-Key` per order submit, parses the error format. 一个 fetch 封装：加 API key、每次下单生成新的幂等键、解析错误。
 - Queries poll with `refetchInterval: 1000`; mutations invalidate `balances`, `orders`, `book`. 每秒轮询；下单或撤单后刷新相关数据。
+- `lib/stream.ts`: one `EventSource` per tab (mounted in `app/providers.tsx`) on `/api/markets/BTC-USDT/stream` writes
+  `book` events into the `["book"]` cache and merges `trades` into `["marketTrades"]` (newest first, deduped by id, max 50).
+  While connected `useBook` polls every 10 s instead of 1 s; when it drops, polling takes over. No stream in mock mode.
+  每个标签页一个 EventSource，直接写 TanStack 缓存；连着时订单簿 10 秒轮询一次兜底，断开时回到每秒轮询。
+- API types come from `lib/api-types.ts`, generated from `docs/openapi.yaml` (§7.3). 接口类型由规范生成。
 - Amounts stay strings; the "Total" in the form is a display-only preview. 金额保持字符串；表单里的合计只做预览。
 - Dark theme, CSS modules, no UI library. Banner always visible. 深色主题，不用 UI 库，提示条一直显示。
 
@@ -466,7 +582,7 @@ Graceful shutdown: stop HTTP → close engine input → drain settler → close 
 |---|---|
 | MySQL | `mysql:8.0` (cached), host **3307**, DBs `arena` + `arena_test` |
 | API | `127.0.0.1:8080` (`HTTP_ADDR`; loopback only, the container uses `:8080`) · Web `:3000` |
-| Env (`.env.example`) | `DB_DSN`, `TEST_DB_DSN`, `HTTP_ADDR`, `ADMIN_KEY` |
+| Env (`.env.example`) | `DB_DSN`, `TEST_DB_DSN`, `HTTP_ADDR`, `ADMIN_KEY`, `TRUSTED_PROXIES` (§7.2) |
 
 ```makefile
 make up        # start MySQL 启动 MySQL
@@ -496,7 +612,7 @@ gofmt, vet, `go test -race`, e2e, web lint + build and the image build.
 | `engine` | priority, partial fill, cancel, STP, determinism (same cmds → same trades), property test (book never crossed; filled ≤ qty) over random sequences | no |
 | `ledger` | concurrent holds (50 / 100 → exactly 50), idempotent repeat, settle worked example (§3.3c) exact numbers, release, faucet once/day, **recon clean after 1,000 random trades across 100 accounts**; `SettleBatch`: mixed batch in order, duplicates inside/across batches, one bad event rolls back all, batches beside concurrent orders without deadlock | yes (`arena_test`) |
 | `settler` | retry in order, cancel reply once, `SETTLER_STUCK`; batching: queued events form one batch, cap at `MaxBatch`, lone event not batched, failed batch falls back one by one, stuck event blocks the rest — with a fake ledger. Plus one run through the **real engine + MySQL**: replies only after commit, open orders == engine book, recon ok | fake: no · integration: yes |
-| `api` | one happy path per endpoint + each error code + missing Idempotency-Key | yes |
+| `api` | one happy path per endpoint + each error code + missing Idempotency-Key; **contract test** against openapi.yaml (§7.3); stream hub and handler: changes, slow client, limits, trusted proxies, disconnect, lifetime, write deadline, shutdown | yes |
 | e2e | `scripts/e2e.sh`: register 2 users → faucet → cross orders → check balances → recon ok | yes |
 | load | k6 `orders.js`, 200 VUs × 60s | yes |
 
@@ -519,3 +635,17 @@ Ledger/API tests truncate tables between tests and skip with a clear message if 
 11. **"Does batching break ordering or idempotency?" 批量会破坏顺序或幂等吗？** — no: one goroutine applies the drained slice in channel order; every event keeps its own journal key, so a duplicate inside a batch or a replayed batch is a no-op (§6.4 table). 不会：一个 goroutine 按通道顺序执行；每个事件保留自己的 journal 键，批内重复或整批重放都是空操作。
 12. **"One bad trade in a batch of 256 — what happens to the other 255?" 256 个里有一个坏成交，其他 255 个怎么办？** — the batch rolls back, nothing is answered, and the same events are re-applied one per transaction: good ones commit, the bad one is retried and alerts (`SETTLER_STUCK`) as before, later ones wait. Nothing is lost or skipped. 整批回滚、不回复任何人，然后逐个事务重做：好的提交，坏的照旧重试并报警，后面的等着。没有丢失、没有跳过。
 13. **"Why not flush a batch every 10 ms with a timer?" 为什么不用定时器每 10 ms 刷一批？** — a timer adds latency when traffic is low and buys nothing when it is high: under load the channel is already full, so a non-blocking drain gets full batches for free; when idle a lone event goes straight through the old path. 定时器在流量低时白白增加延迟，流量高时也没有好处：负载下通道本来就是满的，不阻塞地取就能拿到满批；空闲时单个事件直接走原路径。
+14. **"Why SSE and not WebSocket or polling?" 为什么用 SSE？** — data flows one way (server → browser); SSE is plain HTTP, passes
+    our Next proxy unchanged and `EventSource` reconnects by itself. WebSocket adds an upgrade and hand-written reconnects for
+    no gain; polling costs N requests a second for N viewers (§7.2). 单向数据；SSE 就是普通 HTTP，自带重连。
+15. **"1,000 viewers — how many engine snapshots?" 一千人看要多少次快照？** — five a second in total: one hub polls and fans out to
+    buffered channels; each change is encoded once (§7.2). 总共每秒 5 次。
+16. **"What happens to a slow client?" 慢客户端怎么办？** — its buffer fills and the hub drops it instead of waiting or skipping;
+    EventSource reconnects with the full state. Its slot counts until its handler returns (§7.2). 断开它，浏览器重连拿完整状态。
+17. **"The stream is public — can someone exhaust it?" 推送公开，会被耗尽吗？** — 1,000 total, 5 per TCP peer IP (X-Forwarded-For is
+    never read: Next passes the browser's own value through), 10 s write deadline, 30 min lifetime, disconnects noticed at
+    once. Honest limit: the Next proxy is exempt from the per-IP cap, so behind it only the global cap holds; per-user
+    limits belong at the edge (§7.2). 有总数、每 IP（按 TCP 对端，不读转发头）、写超时、寿命限制；Next 代理被豁免每 IP 限制，按用户的限制应放在边缘。
+18. **"How do you know the docs match the code?" 怎么保证文档和代码一致？** — the contract test validates every real response against
+    openapi.yaml and checks routes ↔ spec both ways; frontend types are generated from the same file and CI fails if they're
+    stale (§7.3). 契约测试校验真实响应；前端类型由同一份规范生成。

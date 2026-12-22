@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "gen:api": "openapi-typescript ../docs/openapi.yaml --array-length -o lib/api-types.ts"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.108.9",
@@ -20,6 +21,7 @@
     "@types/react-dom": "^19",
     "eslint": "^10",
     "eslint-config-next": "16.5.3",
+    "openapi-typescript": "7.13.0",
     "typescript": "^5"
   },
   "packageManager": "pnpm@11.20.0"

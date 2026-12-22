@@ -46,7 +46,16 @@ services:
       # Not hardcoded: empty means the dev default with a warning (cmd/exchange). Set ADMIN_KEY to change it.
       # 不写死：为空时用开发默认值并打印警告（见 cmd/exchange）。要换就设置 ADMIN_KEY。
       ADMIN_KEY: ${ADMIN_KEY:-}
+      # Browsers reach the API through the web container's /api rewrite, so every browser arrives from this
+      # one address: it skips the per-IP stream cap, the global cap of 1,000 still applies (TECH-SPEC §7.2).
+      # X-Forwarded-For is never read (Next passes the browser's own value through). Not the whole subnet: on
+      # Docker Desktop, host clients of the published port can arrive from the network's gateway address.
+      # 浏览器经 web 容器的 /api 代理访问接口，所以所有浏览器都从这一个地址来：它不受每 IP 推送限制，总数 1,000 的限制照样生效
+      # （技术方案 §7.2）。从不读 X-Forwarded-For（Next 会把浏览器自己写的值原样转发）。不豁免整个子网：在 Docker Desktop 上，
+      # 访问已发布端口的宿主机客户端可能来自网络的网关地址。
+      TRUSTED_PROXIES: 172.29.40.10
     ports: ["127.0.0.1:${API_PORT:-8080}:8080"]
+    networks: [default, edge] # default: reaches mysql; edge: reached by web 默认网络连 mysql；edge 网络给 web 访问
     depends_on:
       mysql:
         condition: service_healthy # start only after MySQL answers 等 MySQL 能应答再启动
@@ -65,6 +74,10 @@ services:
       args:
         API_ORIGIN: http://api:8080
     ports: ["127.0.0.1:${WEB_PORT:-3000}:3000"]
+    # A fixed address, so the api service can name it in TRUSTED_PROXIES. 固定地址，api 才能在 TRUSTED_PROXIES 里写它。
+    networks:
+      edge:
+        ipv4_address: 172.29.40.10
     depends_on:
       api:
         condition: service_healthy
@@ -76,3 +89,14 @@ services:
 
 volumes:
   mysql-data:
+
+# `edge` (web → api only) has a fixed subnet so the web container can have a fixed address. It is a
+# separate network, so the default one that `make up` already created for mysql is left unchanged.
+# If 172.29.40.0/24 clashes with a network on your machine, change it here, in web and in TRUSTED_PROXIES.
+# edge 网络（只有 web → api）用固定子网，web 容器才能有固定地址。它是单独的网络，`make up` 已经给 mysql 建好的默认网络不受影响。
+# 如果 172.29.40.0/24 和你机器上的网络冲突，这里、web 和 TRUSTED_PROXIES 一起改。
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 172.29.40.0/24

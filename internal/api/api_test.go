@@ -26,12 +26,19 @@ const adminKey = "test-admin"
 // and the Hertz server called in-process through ut.PerformRequest (no network).
 // env 是测试里的一整个交易所：arena_test 上的真实账本、真实的引擎和结算 goroutine，Hertz 服务用 ut.PerformRequest 进程内调用（不走网络）。
 type env struct {
-	t   *testing.T
-	h   *server.Hertz
-	db  *sql.DB
-	l   *ledger.Ledger
-	seq int
+	t    *testing.T
+	h    *server.Hertz
+	db   *sql.DB
+	l    *ledger.Ledger
+	eng  *engine.Engine
+	hub  *Hub // running (every 20 ms) only when run is true 只有 run 为 true 时才运行（每 20 毫秒）
+	deps Deps // what h was built with, to build a real-port server (stream tests) 构建 h 用的依赖，推送测试用它起真实端口的服务
+	seq  int
 }
+
+// testHubConfig: fast ticks so stream tests don't wait; a small client limit. 周期很短，推送测试不用久等；客户端上限很小。
+var testHubConfig = HubConfig{Interval: 20 * time.Millisecond, Buffer: 16, MaxClients: 4, PerIP: 4,
+	Heartbeat: time.Minute, MaxLifetime: time.Hour, WriteTimeout: 2 * time.Second}
 
 // newEnv starts engine + settler (unless run is false: then the engine is built with zero-size
 // buffers and never runs, so every TrySubmit fails — the BUSY case).
@@ -41,22 +48,26 @@ func newEnv(t *testing.T, run bool) *env {
 	db := testdb.Open(t)
 	l := ledger.New(db)
 	var eng *engine.Engine
+	var hub *Hub
 	if run {
 		eng = engine.New(ids.NewID, 64, 64)
+		hub = NewHub(eng, l, testHubConfig)
 		ctx, cancel := context.WithCancel(context.Background())
 		var wg sync.WaitGroup
-		wg.Add(2)
+		wg.Add(3)
 		go func() { defer wg.Done(); eng.Run(ctx) }()
 		go func() { defer wg.Done(); settler.Run(ctx, eng.Events(), l, settler.DefaultBackoff) }()
+		go func() { defer wg.Done(); hub.Run(ctx) }()
 		// Cleanups run last-in first-out, so this runs before testdb closes the pool.
 		// Cleanup 后进先出，所以这一步在 testdb 关闭连接池之前执行。
 		t.Cleanup(func() { cancel(); wg.Wait() })
 	} else {
 		eng = engine.New(ids.NewID, 0, 0)
+		hub = NewHub(eng, l, testHubConfig) // never runs 不运行
 	}
-	h := NewServer(":0", Deps{DB: db, Ledger: l, Engine: eng, AdminKey: adminKey,
-		Now: func() time.Time { return time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC) }})
-	return &env{t: t, h: h, db: db, l: l}
+	deps := Deps{DB: db, Ledger: l, Engine: eng, AdminKey: adminKey, Hub: hub,
+		Now: func() time.Time { return time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC) }}
+	return &env{t: t, h: NewServer(":0", deps), db: db, l: l, eng: eng, hub: hub, deps: deps}
 }
 
 // do sends one request and returns status and body. do 发一个请求，返回状态码和响应体。
@@ -474,12 +485,64 @@ func TestAdminReconRequiresKey(t *testing.T) {
 	e.requireRecon()
 }
 
+// /v1/docs and /openapi.yaml serve the raw YAML (the compose healthcheck polls /v1/docs); /docs serves
+// the interactive HTML page, which loads /openapi.yaml.
+// /v1/docs 和 /openapi.yaml 返回原始 YAML（compose 健康检查轮询 /v1/docs）；/docs 返回交互式 HTML 页面，它会加载 /openapi.yaml。
 func TestDocs(t *testing.T) {
 	e := newEnv(t, true)
-	for _, p := range []string{"/v1/docs", "/docs"} {
+	for _, p := range []string{"/v1/docs", "/openapi.yaml"} {
 		w := ut.PerformRequest(e.h.Engine, "GET", p, nil)
 		require.Equal(t, 200, w.Code, p)
 		require.True(t, strings.HasPrefix(w.Body.String(), "openapi: 3.0.3"), p)
 		require.Contains(t, w.Header().Get("Content-Type"), "yaml")
+	}
+	w := ut.PerformRequest(e.h.Engine, "GET", "/docs", nil)
+	require.Equal(t, 200, w.Code)
+	require.Contains(t, w.Header().Get("Content-Type"), "text/html")
+	require.Contains(t, w.Body.String(), `url: "/openapi.yaml"`)
+	require.Contains(t, w.Body.String(), `integrity="sha384-`)
+}
+
+// GET /markets/BTC-USDT/trades: public, settled trades only, newest first, limit 1..100.
+// GET /markets/BTC-USDT/trades：公开接口，只有已结算的成交，最新在前，limit 1..100。
+func TestMarketTrades(t *testing.T) {
+	e := newEnv(t, true)
+	code, body := e.do("GET", "/v1/markets/BTC-USDT/trades", "") // no key: public 不带密钥：公开接口
+	require.Equal(t, 200, code)
+	require.JSONEq(t, `{"trades":[]}`, string(body))
+
+	seller, buyer := e.user(), e.user()
+	e.place(seller, "sell", "49000.00", "0.0500", "s1")
+	e.place(seller, "sell", "49500.00", "0.1000", "s2")
+	e.place(buyer, "buy", "50000.00", "0.1500", "b1") // takes both levels 吃掉两档
+
+	var got marketTradesResp
+	require.Eventually(t, func() bool {
+		code, body := e.do("GET", "/v1/markets/BTC-USDT/trades?limit=10", "")
+		require.Equal(t, 200, code)
+		require.NoError(t, json.Unmarshal(body, &got))
+		return len(got.Trades) == 2
+	}, 5*time.Second, 20*time.Millisecond)
+	// Newest first: the second fill (at 49500) has the larger ID. 最新在前：第二笔（49500）的成交号更大。
+	require.Equal(t, "49500.00", got.Trades[0].Price)
+	require.Equal(t, "0.1000", got.Trades[0].Qty)
+	require.Equal(t, "49000.00", got.Trades[1].Price)
+	require.Greater(t, got.Trades[0].ID, got.Trades[1].ID) // same length, so string order = number order 位数相同，字符串顺序即数字顺序
+	_, err := time.Parse(time.RFC3339Nano, got.Trades[0].Time)
+	require.NoError(t, err)
+	code, body = e.do("GET", "/v1/markets/BTC-USDT/trades", "")
+	require.Equal(t, 200, code)
+	require.NotContains(t, string(body), "user") // no user IDs in public data 公开数据里没有用户 ID
+	require.NotContains(t, string(body), "fee")
+
+	code, body = e.do("GET", "/v1/markets/BTC-USDT/trades?limit=1", "")
+	require.Equal(t, 200, code)
+	require.NoError(t, json.Unmarshal(body, &got))
+	require.Len(t, got.Trades, 1)
+
+	for _, q := range []string{"?limit=0", "?limit=101", "?limit=x"} {
+		code, body := e.do("GET", "/v1/markets/BTC-USDT/trades"+q, "")
+		require.Equal(t, 400, code, q)
+		require.Equal(t, "INVALID_REQUEST", decodeError(t, body).Code, q)
 	}
 }
