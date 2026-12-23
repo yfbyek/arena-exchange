@@ -253,9 +253,16 @@ func (l *Ledger) OrderByID(ctx context.Context, id, userID int64) (Order, error)
 }
 
 // UserOrders lists one user's orders, newest first. status "open" means new + partially_filled,
-// "" means all, anything else is matched exactly (e.g. "filled").
+// "" means all, anything else is matched exactly (e.g. "filled"). limit > 0 returns at most that many:
+// the newest ones that match status. limit <= 0 means no limit (every matching order), which is what
+// GET /v1/orders does when the client sends no ?limit=. The cut is a SQL LIMIT placed after WHERE and
+// ORDER BY, so MySQL filters and sorts first and sends back only those rows; we never load every row
+// into Go just to drop most of them.
 // UserOrders 列出某用户的订单，最新的在前。status 为 "open" 表示 new + partially_filled，"" 表示全部，其他值精确匹配。
-func (l *Ledger) UserOrders(ctx context.Context, userID int64, status string) ([]Order, error) {
+// limit > 0 时最多返回这么多张，取符合 status 的最新几张；limit <= 0 表示不限（返回全部符合的订单），
+// GET /v1/orders 不带 ?limit= 时就是这样。截断用 SQL 的 LIMIT，写在 WHERE 和 ORDER BY 之后：
+// MySQL 先过滤和排序，只把这几行发回来，不会把所有行读进 Go 再丢掉大部分。
+func (l *Ledger) UserOrders(ctx context.Context, userID int64, status string, limit int) ([]Order, error) {
 	q := `SELECT ` + orderCols + ` FROM orders WHERE user_id = ?`
 	args := []any{userID}
 	switch status {
@@ -266,7 +273,12 @@ func (l *Ledger) UserOrders(ctx context.Context, userID int64, status string) ([
 		q += ` AND status = ?`
 		args = append(args, status)
 	}
-	return l.queryOrders(ctx, q+` ORDER BY id DESC`, args...)
+	q += ` ORDER BY id DESC`
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	return l.queryOrders(ctx, q, args...)
 }
 
 // OpenOrders lists every user's open orders (new + partially_filled) in id order, which is time

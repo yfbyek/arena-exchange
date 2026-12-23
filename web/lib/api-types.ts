@@ -855,6 +855,8 @@ export interface operations {
             query?: {
                 /** @description `open` = new + partially_filled; `all` = every status */
                 status?: "open" | "all";
+                /** @description Return at most this many orders: the newest that match `status`. Without it, all matching orders are returned */
+                limit?: number;
             };
             header?: never;
             path?: never;

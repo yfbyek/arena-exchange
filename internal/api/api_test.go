@@ -337,6 +337,101 @@ func TestListOrders(t *testing.T) {
 	require.Equal(t, "INVALID_REQUEST", decodeError(t, body).Code)
 }
 
+// GET /v1/orders?limit=N (1..200): at most N orders, the newest that match ?status — the cut comes after
+// the filter. Without limit, or with an empty one (?limit=), every matching order comes back as before.
+// GET /v1/orders?limit=N（1..200）：最多 N 张，取符合 ?status 的最新几张，先过滤再截断。
+// 不带 limit 或 limit 为空（?limit=）时和以前一样返回全部符合的订单。
+func TestListOrdersLimit(t *testing.T) {
+	e := newEnv(t, true)
+	k, other := e.user(), e.user()
+	_, o1 := e.place(k, "buy", "1000.00", "0.0100", "l1")
+	_, o2 := e.place(k, "buy", "1001.00", "0.0100", "l2")
+	_, o3 := e.place(k, "sell", "90000.00", "0.0100", "l3")
+	// The newest order of all is someone else's, and k's newest (o3) is cancelled. So with ?limit=1 the
+	// open list must still find o2: a limit taken before the filter would return nothing.
+	// 全表最新的一张是别人的，k 最新的一张（o3）已撤。所以 ?limit=1 的挂单列表仍要找到 o2：先截断再过滤的话会什么都拿不到。
+	code, _ := e.place(other, "buy", "1002.00", "0.0100", "x1")
+	require.Equal(t, 201, code)
+	code, _ = e.do("DELETE", "/v1/orders/"+o3.ID, "", key(k))
+	require.Equal(t, 200, code)
+
+	cases := []struct {
+		name, query string
+		want        []string // order IDs, newest first 订单号，最新的在前
+	}{
+		{"no limit, default status (open)", "", []string{o2.ID, o1.ID}},
+		{"no limit, all", "?status=all", []string{o3.ID, o2.ID, o1.ID}},
+		{"empty limit is the same as none", "?status=all&limit=", []string{o3.ID, o2.ID, o1.ID}},
+		{"limit 1, default status: the newest open one", "?limit=1", []string{o2.ID}},
+		{"limit 1, open", "?status=open&limit=1", []string{o2.ID}},
+		{"limit 1, all: the newest", "?status=all&limit=1", []string{o3.ID}},
+		{"limit 2, all", "?limit=2&status=all", []string{o3.ID, o2.ID}},
+		{"limit 2, open: exactly as many as there are", "?status=open&limit=2", []string{o2.ID, o1.ID}},
+		{"largest limit, more than there are", "?status=all&limit=200", []string{o3.ID, o2.ID, o1.ID}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			code, body := e.do("GET", "/v1/orders"+c.query, "", key(k))
+			require.Equal(t, 200, code, string(body))
+			var os []orderJSON
+			require.NoError(t, json.Unmarshal(body, &os))
+			got := []string{}
+			for _, o := range os {
+				got = append(got, o.ID)
+			}
+			require.Equal(t, c.want, got)
+		})
+	}
+}
+
+// An invalid ?limit= on GET /v1/orders is 400 INVALID_REQUEST in the §7 error format, and the request
+// stops before the ledger. To prove the second part the handler gets a ledger on a closed pool: any query
+// that reached it would answer 500 INTERNAL instead (the valid limit at the end shows that it does).
+// The route is registered without RequireUser, because the key lookup needs the database too.
+// GET /v1/orders 的 ?limit= 不合法时按 §7 格式回 400 INVALID_REQUEST，而且请求到不了账本。为了证明后一点，
+// 这里给处理函数一个连接池已关闭的账本：只要有查询走到账本，响应就会变成 500 INTERNAL（最后用一个合法的 limit 证明确实如此）。
+// 路由没有挂 RequireUser，因为查密钥也要用数据库。
+func TestListOrdersRejectsBadLimit(t *testing.T) {
+	db, err := sql.Open("mysql", testdb.DefaultDSN) // Open only parses the DSN, it does not connect 只解析 DSN，不建立连接
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	a := &handlers{Deps: Deps{DB: db, Ledger: ledger.New(db)}}
+	h := server.New()
+	h.Use(RequestID())
+	h.GET("/v1/orders", a.listOrders)
+
+	cases := []struct{ name, query string }{
+		{"zero", "?limit=0"},
+		{"one above the maximum", "?limit=201"},
+		{"negative", "?limit=-1"},
+		{"not a number", "?limit=abc"},
+		{"decimal", "?limit=1.5"},
+		{"exponent", "?limit=1e2"},
+		{"too large for int64", "?limit=9223372036854775808"},
+		{"far too large for an int", "?limit=99999999999999999999999999"},
+		{"only a space", "?limit=%20"},
+		{"bad limit with status=open", "?status=open&limit=0"},
+		{"bad limit with status=all", "?limit=abc&status=all"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := ut.PerformRequest(h.Engine, "GET", "/v1/orders"+c.query, nil)
+			require.Equal(t, 400, w.Code, w.Body.String())
+			got := decodeError(t, w.Body.Bytes())
+			require.Equal(t, "INVALID_REQUEST", got.Code)
+			require.Equal(t, "limit must be an integer between 1 and 200", got.Message)
+			require.NotEmpty(t, got.RequestID)
+			require.Equal(t, w.Header().Get("X-Request-Id"), got.RequestID)
+		})
+	}
+
+	// Control: a valid limit does reach the ledger, and the closed pool turns that into 500.
+	// 对照：合法的 limit 会走到账本，连接池已关闭，所以是 500。
+	w := ut.PerformRequest(h.Engine, "GET", "/v1/orders?limit=1", nil)
+	require.Equal(t, 500, w.Code, w.Body.String())
+	require.Equal(t, "INTERNAL", decodeError(t, w.Body.Bytes()).Code)
+}
+
 func TestCancelOrder(t *testing.T) {
 	e := newEnv(t, true)
 	k := e.user()

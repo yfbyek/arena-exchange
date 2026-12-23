@@ -393,7 +393,7 @@ Base `http://localhost:8080/v1`. Auth header `X-API-Key` (except register, the t
 | GET | `/balances` | — | `[{"asset":"USDT","available":"10000.000000","held":"0.000000"}, …]` |
 | POST | `/orders` | `{"side":"buy","price":"50000.00","qty":"0.5000","client_order_id":"opt"}` + `Idempotency-Key` | `{"id":"…","status":"new",…}` |
 | DELETE | `/orders/{id}` | — | `{"id":"…","status":"cancelled"}` |
-| GET | `/orders?status=open` | — | `[order…]` |
+| GET | `/orders?status=open` | optional `limit` 1..200: the newest that match `status`; no default, without it all matching orders 可选 `limit` 1..200：取符合 `status` 的最新几张；没有默认值，不带则返回全部符合的订单 | `[order…]` |
 | GET | `/trades/mine?limit=50` | — | `[{"id","side","price","qty","fee","created_at"}…]` |
 | GET | `/markets/BTC-USDT/book?depth=10` | — | `{"bids":[["50000.00","0.5000"]],"asks":[…]}` |
 | GET | `/markets/BTC-USDT/trades?limit=50` | public, limit 1..100 公开 | `{"trades":[{"id","price","qty","time"}…]}` newest first, settled only 最新在前，只含已结算 |

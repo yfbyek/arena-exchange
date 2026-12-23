@@ -196,11 +196,11 @@ func TestOrderQueries(t *testing.T) {
 	_, err = l.OrderByID(ctx, o1.ID, b)
 	require.ErrorIs(t, err, ErrOrderNotFound, "someone else's order looks like it doesn't exist")
 
-	open, err := l.UserOrders(ctx, a, "open")
+	open, err := l.UserOrders(ctx, a, "open", 0)
 	require.NoError(t, err)
 	require.Len(t, open, 1)
 	require.Equal(t, o1.ID, open[0].ID)
-	all, err := l.UserOrders(ctx, a, "")
+	all, err := l.UserOrders(ctx, a, "", 0)
 	require.NoError(t, err)
 	require.Len(t, all, 2)
 
@@ -208,6 +208,58 @@ func TestOrderQueries(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, everyone, 2)
 	require.Equal(t, []int64{o1.ID, o3.ID}, []int64{everyone[0].ID, everyone[1].ID})
+}
+
+// TestUserOrdersLimit: limit > 0 keeps only the newest `limit` orders that match status, and the cut
+// comes after the filters (user and status); limit <= 0 means no limit, which is what GET /v1/orders
+// without ?limit= asks for.
+// limit > 0 时只留下符合 status 的最新 limit 张，先过滤（用户和状态）再截断；limit <= 0 表示不限，
+// GET /v1/orders 不带 ?limit= 时就是这样调用的。
+func TestUserOrdersLimit(t *testing.T) {
+	l, db := newLedger(t)
+	ctx := context.Background()
+	a, b := newUser(t, l), newUser(t, l)
+	require.NoError(t, l.Faucet(ctx, a, nowUTC()))
+	require.NoError(t, l.Faucet(ctx, b, nowUTC()))
+	o1 := place(t, l, a, "buy", 100*usdt, btc/100, "1").ID
+	o2 := place(t, l, a, "buy", 100*usdt, btc/100, "2").ID
+	o3 := place(t, l, a, "buy", 100*usdt, btc/100, "3").ID
+	// The newest order of all belongs to b, and a's newest (o3) is no longer open. So a limit applied
+	// before the filters would return the wrong rows, or none.
+	// 全表最新的一张是 b 的，a 最新的一张（o3）已经不是挂单。所以如果先截断再过滤，结果会不对，甚至是空的。
+	place(t, l, b, "buy", 100*usdt, btc/100, "4")
+	_, err := db.Exec(`UPDATE orders SET status = 'filled' WHERE id = ?`, o3)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name   string
+		status string
+		limit  int
+		want   []int64 // order IDs, newest first 订单号，最新的在前
+	}{
+		{"no limit, every status", "", 0, []int64{o3, o2, o1}},
+		{"negative limit is no limit too", "", -1, []int64{o3, o2, o1}},
+		{"limit 1, every status: a's newest, not b's", "", 1, []int64{o3}},
+		{"limit 2, every status", "", 2, []int64{o3, o2}},
+		{"limit equal to the row count", "", 3, []int64{o3, o2, o1}},
+		{"limit above the row count", "", 200, []int64{o3, o2, o1}},
+		{"no limit, open", "open", 0, []int64{o2, o1}},
+		{"limit 1, open: the newest open one, not the newest", "open", 1, []int64{o2}},
+		{"limit 1, exact status", "filled", 1, []int64{o3}},
+		{"limit 1, status nobody has", "cancelled", 1, []int64{}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			orders, err := l.UserOrders(ctx, a, c.status, c.limit)
+			require.NoError(t, err)
+			got := []int64{}
+			for _, o := range orders {
+				require.Equal(t, a, o.UserID)
+				got = append(got, o.ID)
+			}
+			require.Equal(t, c.want, got)
+		})
+	}
 }
 
 // TestPlaceOrderValidates: the ledger re-checks its input even though the API already did (defence

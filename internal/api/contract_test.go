@@ -166,7 +166,9 @@ func TestOpenAPIContract(t *testing.T) {
 
 	k.call(e, "GET", "/v1/orders", "/v1/orders", "", 200, seller)
 	k.call(e, "GET", "/v1/orders", "/v1/orders?status=all", "", 200, seller)
+	k.call(e, "GET", "/v1/orders", "/v1/orders?status=all&limit=1", "", 200, seller)
 	k.call(e, "GET", "/v1/orders", "/v1/orders?status=weird", "", 400, seller)
+	k.call(e, "GET", "/v1/orders", "/v1/orders?limit=0", "", 400, seller)
 	k.call(e, "GET", "/v1/orders", "/v1/orders", "", 401)
 
 	// Cross: the buyer takes the resting sell. 成交：买方吃掉挂着的卖单。
@@ -221,6 +223,33 @@ func TestOpenAPIContract(t *testing.T) {
 	}
 	sort.Strings(missing)
 	require.Empty(t, missing, "operations in docs/openapi.yaml that no contract case exercised")
+}
+
+// TestListOrdersLimitMatchesSpec: docs/openapi.yaml and the handler must agree on ?limit= of GET /v1/orders.
+// The spec declares an optional integer 1..200 with no default (without it every matching order is
+// returned); the bounds are then read from the spec and sent to the real handler: both ends are accepted,
+// one step outside is 400. The contract test above validates responses only, so this is what ties the
+// request parameter to the spec.
+// docs/openapi.yaml 和处理函数对 GET /v1/orders 的 ?limit= 必须一致。规范里它是可选整数 1..200、没有默认值（不带就返回全部符合的订单）；
+// 然后从规范里读出上下界发给真实的处理函数：两端都接受，越界一步就是 400。上面的契约测试只校验响应，所以由这个测试把请求参数和规范对上。
+func TestListOrdersLimitMatchesSpec(t *testing.T) {
+	k := loadContract(t)
+	p := k.doc.Paths.Value("/v1/orders").Get.Parameters.GetByInAndName("query", "limit")
+	require.NotNil(t, p, "GET /v1/orders has no limit query parameter in docs/openapi.yaml")
+	require.False(t, p.Required)
+	s := p.Schema.Value
+	require.True(t, s.Type.Is("integer"))
+	require.NotNil(t, s.Min)
+	require.NotNil(t, s.Max)
+	require.Equal(t, []float64{1, 200}, []float64{*s.Min, *s.Max})
+	require.Nil(t, s.Default, "no default: without limit every matching order is returned")
+
+	e := newEnv(t, true)
+	user := key(e.user())
+	lo, hi := int(*s.Min), int(*s.Max)
+	for _, c := range []struct{ limit, want int }{{lo, 200}, {hi, 200}, {lo - 1, 400}, {hi + 1, 400}} {
+		k.call(e, "GET", "/v1/orders", fmt.Sprintf("/v1/orders?limit=%d", c.limit), "", c.want, user)
+	}
 }
 
 // checkStream: the stream over a real connection (the body is cut after the first events, since a stream

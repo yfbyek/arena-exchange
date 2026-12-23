@@ -336,8 +336,13 @@ func (a *handlers) placeOrder(ctx context.Context, c *app.RequestContext) {
 
 // ── GET /v1/orders, DELETE /v1/orders/:id ───────────────────────────────────
 
-// listOrders: ?status=open (default: new + partially_filled) or ?status=all, newest first.
-// listOrders：?status=open（默认，new + partially_filled）或 ?status=all，最新的在前。
+// listOrders: ?status=open (default: new + partially_filled) or ?status=all, newest first. Optional
+// ?limit=1..200 keeps only the newest N orders that match status. Unlike /trades/mine there is no default:
+// without limit (or with an empty ?limit=) every matching order is returned, as before the parameter
+// existed, so existing clients see no change. A bad limit is 400 before the ledger is asked.
+// listOrders：?status=open（默认，new + partially_filled）或 ?status=all，最新的在前。可选的 ?limit=1..200 只保留
+// 符合 status 的最新 N 张。和 /trades/mine 不同，这里没有默认值：不带 limit（或 ?limit= 为空）时返回全部符合的订单，
+// 和加这个参数之前一样，已有的客户端不受影响。limit 不合法时直接回 400，不会去查账本。
 func (a *handlers) listOrders(ctx context.Context, c *app.RequestContext) {
 	var filter string
 	switch c.DefaultQuery("status", "open") {
@@ -349,7 +354,11 @@ func (a *handlers) listOrders(ctx context.Context, c *app.RequestContext) {
 		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", `status must be "open" or "all"`)
 		return
 	}
-	orders, err := a.Ledger.UserOrders(ctx, c.GetInt64(ctxUserID), filter)
+	limit, ok := queryInt(c, "limit", 0, 1, 200) // absent → 0, the ledger's "no limit" 没传 → 0，账本里 0 表示不限
+	if !ok {
+		return
+	}
+	orders, err := a.Ledger.UserOrders(ctx, c.GetInt64(ctxUserID), filter, limit)
 	if err != nil {
 		writeErr(c, err)
 		return
