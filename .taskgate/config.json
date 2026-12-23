@@ -1,0 +1,12 @@
+{
+  "language": "go + typescript",
+  "checks": [
+    { "name": "go lint", "run": "make lint" },
+    { "name": "go test", "run": "make test" },
+    { "name": "web lint", "run": "cd web && pnpm lint" },
+    { "name": "web test", "run": "cd web && pnpm test" },
+    { "name": "api types in sync", "run": "cd web && pnpm gen:api && git diff --exit-code -- lib/api-types.ts" }
+  ],
+  "sizing": { "small_max_lines": 200, "medium_max_lines": 1000 },
+  "gate": { "enabled": true }
+}
