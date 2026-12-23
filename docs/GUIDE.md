@@ -16,7 +16,7 @@ This guide is the *how*: the order to build things in, with small examples to co
 |---|---|
 | Go 1.23+ | backend 后端 |
 | Node.js 20+ + pnpm | Next.js frontend 前端 |
-| Docker Desktop | run MySQL / Redis / Kafka locally 本地运行依赖 |
+| Docker Desktop | run MySQL (and the full demo stack) locally 本地运行 MySQL（及完整 demo） |
 | make | short commands 简化命令 |
 | k6 | load testing 压测 |
 | VS Code + Claude Code + Go extension | coding 编码 |
