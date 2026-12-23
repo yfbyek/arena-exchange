@@ -218,6 +218,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/healthz": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Health check — can the API reach its database right now?
+         * @description Pings MySQL through the API's connection pool, waiting at most 1 s. The docker compose healthcheck
+         *     of the `api` service polls it. Public and not rate limited. 503 DB_UNAVAILABLE: the ping failed or
+         *     timed out; the message is always the same, the cause is only in the server log under `request_id`.
+         */
+        get: operations["healthz"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/docs": {
         parameters: {
             query?: never;
@@ -227,7 +249,7 @@ export interface paths {
         };
         /**
          * This OpenAPI file (YAML)
-         * @description Same bytes as `GET /openapi.yaml`; kept under /v1 for the healthcheck and the dev proxy (`/api/docs`).
+         * @description Same bytes as `GET /openapi.yaml`; kept under /v1 for the dev proxy (`/api/docs`) and the e2e start-up checks.
          */
         get: operations["specV1"];
         put?: never;
@@ -395,8 +417,13 @@ export interface components {
             ok: boolean;
             mismatches: string[];
         };
+        /** @description The 200 body of GET /healthz; a failed check is a 503 `Error`, not another status value */
+        Health: {
+            /** @enum {string} */
+            status: "ok";
+        };
         /** @enum {string} */
-        ErrorCode: "INVALID_REQUEST" | "MISSING_IDEMPOTENCY_KEY" | "INVALID_TICK" | "INVALID_LOT" | "OUT_OF_BOUNDS" | "UNAUTHORIZED" | "ORDER_NOT_FOUND" | "EMAIL_TAKEN" | "FAUCET_ALREADY_CLAIMED" | "ORDER_NOT_OPEN" | "CLIENT_ORDER_ID_TAKEN" | "INSUFFICIENT_FUNDS" | "RATE_LIMITED" | "BUSY" | "TIMEOUT" | "INTERNAL";
+        ErrorCode: "INVALID_REQUEST" | "MISSING_IDEMPOTENCY_KEY" | "INVALID_TICK" | "INVALID_LOT" | "OUT_OF_BOUNDS" | "UNAUTHORIZED" | "ORDER_NOT_FOUND" | "EMAIL_TAKEN" | "FAUCET_ALREADY_CLAIMED" | "ORDER_NOT_OPEN" | "CLIENT_ORDER_ID_TAKEN" | "INSUFFICIENT_FUNDS" | "RATE_LIMITED" | "BUSY" | "DB_UNAVAILABLE" | "TIMEOUT" | "INTERNAL";
         /** @description The one error shape of every endpoint */
         Error: {
             error: {
@@ -673,6 +700,29 @@ export interface components {
                 };
             };
         };
+        /** @description DB_UNAVAILABLE — the health check could not ping the database within 1 s; details are only in the server log, under request_id */
+        DbUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                /**
+                 * @example {
+                 *       "error": {
+                 *         "code": "DB_UNAVAILABLE",
+                 *         "message": "database unavailable",
+                 *         "request_id": "01JFZQ8X3K9V2B7N4M6C5T1RDA"
+                 *       }
+                 *     }
+                 */
+                "application/json": components["schemas"]["Error"] & {
+                    error?: {
+                        /** @enum {unknown} */
+                        code?: "DB_UNAVAILABLE";
+                    };
+                };
+            };
+        };
         /** @description TIMEOUT — the engine did not answer in time (book 2 s, cancel 5 s) */
         Timeout: {
             headers: {
@@ -855,6 +905,8 @@ export interface operations {
             query?: {
                 /** @description `open` = new + partially_filled; `all` = every status */
                 status?: "open" | "all";
+                /** @description Return at most this many orders: the newest that match `status`. Without it, all matching orders are returned */
+                limit?: number;
             };
             header?: never;
             path?: never;
@@ -1186,6 +1238,32 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             500: components["responses"]["Internal"];
+        };
+    };
+    healthz: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The database answered the ping */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "status": "ok"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["Health"];
+                };
+            };
+            503: components["responses"]["DbUnavailable"];
         };
     };
     specV1: {

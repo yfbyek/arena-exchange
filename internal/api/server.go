@@ -14,7 +14,7 @@ import (
 // pass a test database, a stalled engine or a fixed clock.
 // Deps 是处理函数需要的全部依赖，在 main 里建一次再传进来（不用全局变量），测试就能传测试库、卡住的引擎或固定时钟。
 type Deps struct {
-	DB       *sql.DB        // pool shared by all requests (auth lookups) 所有请求共用的连接池（鉴权查询）
+	DB       *sql.DB        // pool shared by all requests (auth lookups, the /healthz ping) 所有请求共用的连接池（鉴权查询、/healthz 的 ping）
 	Ledger   *ledger.Ledger // every balance change 所有余额变动
 	Engine   *engine.Engine // matching; reached only through TrySubmit + reply channels 撮合；只通过 TrySubmit 和回复通道访问
 	AdminKey string         // X-Admin-Key for /admin/*; "" disables admin routes 为空则关闭管理接口
@@ -71,6 +71,12 @@ func NewServer(addr string, deps Deps, opts ...config.Option) *server.Hertz {
 	h.GET("/docs", a.docsPage)
 	h.GET("/openapi.yaml", a.spec)
 
+	// Health check, also at the root: the compose healthcheck (deploy/docker-compose.yml) polls it. No API
+	// key and no rate limit, so the probe is never turned away for a reason that says nothing about health.
+	// 健康检查也放在根路径：compose 的健康检查（deploy/docker-compose.yml）轮询它。不要 API key、不限流，
+	// 探测就不会因为和健康无关的原因被挡回去。
+	h.GET("/healthz", a.healthz)
+
 	// Public routes: register, market data, the raw spec. 公开路由：注册、行情、原始文档。
 	v1 := h.Group("/v1")
 	// Rate limits sit on the route, before the handler, so a limited request never reaches it: no
@@ -82,7 +88,7 @@ func NewServer(addr string, deps Deps, opts ...config.Option) *server.Hertz {
 	v1.GET("/markets/BTC-USDT/book", a.book) // one pair, so a fixed path instead of :pair 只有一个交易对，用固定路径
 	v1.GET("/markets/BTC-USDT/trades", a.marketTrades)
 	v1.GET("/markets/BTC-USDT/stream", a.stream) // Server-Sent Events, see stream.go 见 stream.go
-	v1.GET("/docs", a.spec)                      // YAML: the compose healthcheck and e2e poll it 健康检查和 e2e 用它
+	v1.GET("/docs", a.spec)                      // YAML: the e2e scripts poll it at start-up e2e 脚本启动时轮询它
 
 	v1.GET("/admin/reconciliation", RequireAdmin(deps.AdminKey), a.recon)
 

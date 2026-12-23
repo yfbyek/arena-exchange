@@ -67,7 +67,15 @@ services:
       mysql:
         condition: service_healthy # start only after MySQL answers 等 MySQL 能应答再启动
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/v1/docs"]
+      # GET /healthz pings MySQL: 200 while the database answers, 503 DB_UNAVAILABLE when it does not. The
+      # ping gives up after 1 s (internal/api/handlers.go), so the answer is back well inside the 3 s
+      # timeout below. busybox wget exits 0 on the 200 and 1 on the 503, which is what makes this check fail;
+      # after `retries` failures in a row the container shows as unhealthy. The old target, /v1/docs, is a
+      # file built into the binary, so it went on answering 200 with MySQL down.
+      # GET /healthz 会 ping MySQL：数据库有应答回 200，没有应答回 503 DB_UNAVAILABLE。ping 最多等 1 秒
+      # （internal/api/handlers.go），所以应答远在下面 3 秒的 timeout 之内。busybox 的 wget 遇到 200 退出码是 0、遇到 503 是 1，
+      # 这次检查就算失败；连续失败 `retries` 次后容器显示为 unhealthy。以前检查的 /v1/docs 是编进二进制的文件，MySQL 挂了它照样回 200。
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
       interval: 2s
       timeout: 3s
       retries: 30

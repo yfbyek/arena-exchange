@@ -6,3 +6,4 @@ web/.next/
 .DS_Store
 coverage.out
 loadtest/summary.json
+.taskgate/tasks/
