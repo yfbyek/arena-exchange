@@ -384,7 +384,7 @@ A trade was ~26 statements ≈ 4.7 ms + 1.3 ms commit, so on an idle database ba
 
 ### 7.1 Endpoints and errors 接口和错误
 
-Base `http://localhost:8080/v1`. Auth header `X-API-Key` (except register, the three market routes and docs). Mutations need `Idempotency-Key` where noted.
+Base `http://localhost:8080/v1`. Auth header `X-API-Key` (except register, the three market routes, docs and the root-level `/healthz`). Mutations need `Idempotency-Key` where noted.
 
 | Method | Path | Body / query | 200/201 response |
 |---|---|---|---|
@@ -399,8 +399,9 @@ Base `http://localhost:8080/v1`. Auth header `X-API-Key` (except register, the t
 | GET | `/markets/BTC-USDT/trades?limit=50` | public, limit 1..100 公开 | `{"trades":[{"id","price","qty","time"}…]}` newest first, settled only 最新在前，只含已结算 |
 | GET | `/markets/BTC-USDT/stream` | public, Server-Sent Events (§7.2) 公开，SSE | `text/event-stream`: `book` and `trades` events + `: ping` |
 | GET | `/admin/reconciliation` | header `X-Admin-Key` | `{"ok":true,"mismatches":[]}` |
-| GET | `/docs` | — | `openapi.yaml` (hand-written; the healthcheck and e2e poll it 健康检查和 e2e 用它) |
+| GET | `/docs` | — | `openapi.yaml` (hand-written; e2e polls it e2e 用它) |
 | GET | `/docs`, `/openapi.yaml` **at the root** 根路径 | — | interactive docs page (Scalar) and the raw spec (§7.3) 交互式文档页和原始规范 |
+| GET | `/healthz` **at the root** 根路径 | — | `{"status":"ok"}`; **503** `DB_UNAVAILABLE` when the database ping fails or takes longer than 1 s (the compose healthcheck polls it) 数据库 ping 失败或超过 1 秒回 503；compose 健康检查用它 |
 
 IDs are returned as **strings** (int64 > 2^53 breaks JS). ID 用字符串返回，int64 太大 JS 会丢精度。
 
@@ -420,6 +421,7 @@ IDs are returned as **strings** (int64 > 2^53 breaks JS). ID 用字符串返回�
 | `INSUFFICIENT_FUNDS` | 422 | not enough available 可用余额不足 |
 | `RATE_LIMITED` | 429 | too many orders/cancels for this user, or registrations from this client IP (§7.4); header `Retry-After` (whole seconds ≥ 1) 请求太频繁，带 Retry-After |
 | `BUSY` | 503 | engine queue full, retry later (§8); for the stream: a stream limit is reached (§7.2) 引擎队列满，稍后重试；推送：达到连接上限 |
+| `DB_UNAVAILABLE` | 503 | `GET /healthz`: the database ping failed or took longer than 1 s (cause logged with request_id) 健康检查：数据库 ping 失败或超过 1 秒，原因按 request_id 查日志 |
 | `TIMEOUT` | 504 | engine/settler didn't answer in time (cancel 5s, book 2s) 超时 |
 | `INTERNAL` | 500 | anything else (logged with request_id) 其他，按 request_id 查日志 |
 
@@ -521,7 +523,7 @@ TRUSTED_PROXIES 的作用（逗号分隔的 IP/CIDR，默认为空）：TCP 对�
    renders `/openapi.yaml` from the same origin, so "Try it" calls this server without CORS. 固定版本加 SRI 校验，同源调用。
 2. **Contract test 契约测试** (`internal/api/contract_test.go`): loads the embedded spec with kin-openapi, `doc.Validate`s it
    (bad `$ref`s, examples that don't match their schema), drives every endpoint through success and main error cases —
-   including BUSY, TIMEOUT, INTERNAL (closed DB pool) and the stream — and checks each response with
+   including BUSY, TIMEOUT, INTERNAL and DB_UNAVAILABLE (closed DB pool) and the stream — and checks each response with
    `openapi3filter.ValidateResponse` (status must be listed, Content-Type, body schema with `additionalProperties: false`
    and `Error.code` narrowed per status). It also fails if a Hertz route is missing from the spec or a spec operation was
    never exercised. 规范自身校验；每个接口的成功和主要错误情况；每个响应按规范校验；路由和规范必须一一对应。
@@ -627,6 +629,8 @@ Graceful shutdown: stop HTTP → close engine input → drain settler → close 
 | Cancel in engine, before settler release 引擎撤了、还没解冻 | order open | order back in book; API never said "cancelled", client retries 订单回到订单簿；接口没返回成功，客户端重试 | ✓ |
 
 **Known trade-off 已知取舍:** a trade the user may have *seen* in the book can disappear on crash. A WAL (SPEC §7) fixes this; it's in "Next steps". 用户在订单簿上看到过的成交，崩溃后可能消失。WAL 能解决，放进「下一步」。
+
+**MySQL unreachable while the API runs 接口运行时 MySQL 连不上:** `GET /healthz` answers 503 `DB_UNAVAILABLE` (§7.1), so the compose healthcheck fails; after 30 failures in a row (`retries: 30`, `interval: 2s` in `deploy/docker-compose.yml`) the `api` container shows as unhealthy. `GET /healthz` 回 503 `DB_UNAVAILABLE`，compose 健康检查失败；连续失败 30 次（`retries: 30`、`interval: 2s`）后 `api` 容器显示为 unhealthy。
 
 ---
 

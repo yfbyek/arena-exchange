@@ -208,6 +208,9 @@ func TestOpenAPIContract(t *testing.T) {
 	k.call(e, "GET", "/openapi.yaml", "/openapi.yaml", "", 200)
 	k.call(e, "GET", "/docs", "/docs", "", 200)
 
+	// ── health (its 503 DB_UNAVAILABLE is in checkInternalErrors) 健康检查（503 在 checkInternalErrors 里）──
+	k.call(e, "GET", "/healthz", "/healthz", "", 200)
+
 	// ── engine BUSY / TIMEOUT, database down ──
 	k.checkEngineFailures(t)
 	k.checkInternalErrors(t)
@@ -325,8 +328,10 @@ func (k *contract) checkEngineFailures(t *testing.T) {
 }
 
 // checkInternalErrors: with the database pool closed, every endpoint that reads MySQL answers 500
-// INTERNAL in the documented format (no SQL details).
-// checkInternalErrors：连接池关掉后，每个要读 MySQL 的接口都按规范格式回 500 INTERNAL（不带 SQL 细节）。
+// INTERNAL in the documented format (no SQL details), and GET /healthz, whose whole job is to report
+// exactly this, answers 503 DB_UNAVAILABLE.
+// checkInternalErrors：连接池关掉后，每个要读 MySQL 的接口都按规范格式回 500 INTERNAL（不带 SQL 细节）；
+// 而 GET /healthz 的任务就是报告这种情况，它回 503 DB_UNAVAILABLE。
 func (k *contract) checkInternalErrors(t *testing.T) {
 	db := testdb.Open(t)
 	down := &env{t: t, db: db, l: ledger.New(db)}
@@ -348,6 +353,8 @@ func (k *contract) checkInternalErrors(t *testing.T) {
 		body := k.call(down, c.method, c.tpl, c.url, c.body, 500, user, idem("k"), ut.Header{Key: "X-Admin-Key", Value: adminKey})
 		require.Equal(t, "INTERNAL", decodeError(t, body).Code)
 	}
+	body := k.call(down, "GET", "/healthz", "/healthz", "", 503)
+	require.Equal(t, "DB_UNAVAILABLE", decodeError(t, body).Code)
 }
 
 // jsonField reads one top-level string field of a JSON body. jsonField 读取 JSON 响应体顶层的一个字符串字段。

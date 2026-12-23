@@ -518,7 +518,7 @@ func (a *handlers) marketTrades(ctx context.Context, c *app.RequestContext) {
 	c.JSON(http.StatusOK, marketTradesResp{Trades: toMarketTrades(ts)})
 }
 
-// ── GET /v1/admin/reconciliation, docs ──────────────────────────────────────
+// ── GET /v1/admin/reconciliation ────────────────────────────────────────────
 
 // recon runs the three ledger checks (TECH-SPEC §3.7): {"ok":true,"mismatches":[]}.
 // recon 执行账本的三项检查（技术方案 §3.7）。
@@ -535,8 +535,49 @@ func (a *handlers) recon(ctx context.Context, c *app.RequestContext) {
 	c.JSON(http.StatusOK, reconResp{OK: rep.OK, Mismatches: mismatches})
 }
 
+// ── GET /healthz ────────────────────────────────────────────────────────────
+
+// healthPingTimeout bounds the database ping of GET /healthz. 1 s: a ping on a healthy pool is answered in
+// about a millisecond or less, so 1 s only cuts off a ping that is stuck; and the compose healthcheck gives
+// its wget 3 s (deploy/docker-compose.yml), so the 503 arrives with about 2 s to spare instead of the probe
+// running out of time with no answer at all.
+// healthPingTimeout 限制 GET /healthz 里数据库 ping 的时长。取 1 秒：连接池正常时 ping 大约 1 毫秒以内就有应答，1 秒只会掐掉卡住的 ping；
+// compose 健康检查给 wget 3 秒（deploy/docker-compose.yml），所以 503 能提前约 2 秒送到，而不是探测超时、什么应答都没拿到。
+const healthPingTimeout = time.Second
+
+// healthResp is the Health schema, the 200 body of GET /healthz. A failed ping is not a "status" value:
+// it is a 503 in the §7 error format.
+// healthResp 是 Health 结构，即 GET /healthz 的 200 响应体。ping 失败不是另一种 status，而是 §7 错误格式的 503。
+type healthResp struct {
+	Status string `json:"status"` // always "ok" 永远是 "ok"
+}
+
+// healthz answers "can this process reach MySQL right now?" for the compose healthcheck. It pings through
+// the shared pool, the same one every request uses, so it also waits for a free connection like a request
+// would. 200 {"status":"ok"}; 503 DB_UNAVAILABLE when the ping fails or takes longer than
+// healthPingTimeout. The timeout is added to the request's ctx, so the ping also stops when the client
+// hangs up. The client gets one fixed message: the driver's error can name host, port and user, so it
+// goes to the log only, with the request_id (the DSN is never logged).
+// healthz 替 compose 健康检查回答「这个进程现在连得上 MySQL 吗」。它通过共用的连接池 ping（和所有请求用的是同一个），
+// 所以也和普通请求一样要等到一个空闲连接。正常回 200 {"status":"ok"}；ping 失败或超过 healthPingTimeout 回 503 DB_UNAVAILABLE。
+// 超时是加在请求的 ctx 上的，所以客户端断开时 ping 也会停。客户端只拿到一句固定的话：驱动的错误可能带主机、端口、用户名，
+// 所以只带着 request_id 写进日志（DSN 从不记录）。
+func (a *handlers) healthz(ctx context.Context, c *app.RequestContext) {
+	pingCtx, cancel := context.WithTimeout(ctx, healthPingTimeout)
+	defer cancel()
+	if err := a.DB.PingContext(pingCtx); err != nil {
+		slog.Error("healthz: database ping failed", "request_id", c.GetString(ctxRequestID), "path", string(c.Path()), "err", err)
+		writeError(c, http.StatusServiceUnavailable, "DB_UNAVAILABLE", "database unavailable")
+		return
+	}
+	c.JSON(http.StatusOK, healthResp{Status: "ok"})
+}
+
+// ── docs ────────────────────────────────────────────────────────────────────
+
 // spec serves the hand-written docs/openapi.yaml, embedded at build time (GET /openapi.yaml and
-// /v1/docs; the compose healthcheck and scripts/e2e.sh poll /v1/docs). spec 返回编译时嵌入的 openapi.yaml。
+// /v1/docs; scripts/e2e.sh and the Playwright config poll /v1/docs to see that the server is up).
+// spec 返回编译时嵌入的手写 openapi.yaml（GET /openapi.yaml 和 /v1/docs；scripts/e2e.sh 和 Playwright 配置轮询 /v1/docs 判断服务是否起来了）。
 func (a *handlers) spec(ctx context.Context, c *app.RequestContext) {
 	c.Data(http.StatusOK, "application/yaml; charset=utf-8", docs.OpenAPI)
 }

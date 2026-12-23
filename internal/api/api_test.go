@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/stretchr/testify/require"
@@ -585,9 +587,9 @@ func TestAdminReconRequiresKey(t *testing.T) {
 	e.requireRecon()
 }
 
-// /v1/docs and /openapi.yaml serve the raw YAML (the compose healthcheck polls /v1/docs); /docs serves
-// the interactive HTML page, which loads /openapi.yaml.
-// /v1/docs 和 /openapi.yaml 返回原始 YAML（compose 健康检查轮询 /v1/docs）；/docs 返回交互式 HTML 页面，它会加载 /openapi.yaml。
+// /v1/docs and /openapi.yaml serve the raw YAML (scripts/e2e.sh and the Playwright config poll /v1/docs at
+// start-up); /docs serves the interactive HTML page, which loads /openapi.yaml.
+// /v1/docs 和 /openapi.yaml 返回原始 YAML（scripts/e2e.sh 和 Playwright 配置在启动时轮询 /v1/docs）；/docs 返回交互式 HTML 页面，它会加载 /openapi.yaml。
 func TestDocs(t *testing.T) {
 	e := newEnv(t, true)
 	for _, p := range []string{"/v1/docs", "/openapi.yaml"} {
@@ -601,6 +603,188 @@ func TestDocs(t *testing.T) {
 	require.Contains(t, w.Header().Get("Content-Type"), "text/html")
 	require.Contains(t, w.Body.String(), `url: "/openapi.yaml"`)
 	require.Contains(t, w.Body.String(), `integrity="sha384-`)
+}
+
+// ── GET /healthz ────────────────────────────────────────────────────────────
+
+// healthzAnswerWithin is how soon /healthz must answer, whatever the database does. The compose healthcheck
+// (deploy/docker-compose.yml) allows its wget 3 s, so an answer within 2 s leaves it a full second.
+// healthzAnswerWithin 是 /healthz 无论数据库怎样都必须应答的时限。compose 健康检查（deploy/docker-compose.yml）只给 wget 3 秒，
+// 2 秒内应答就还给它留了整整 1 秒。
+const healthzAnswerWithin = 2 * time.Second
+
+// getHealthz sends GET /healthz (no API key unless one is passed) and fails the test when no answer comes
+// within healthzAnswerWithin, instead of hanging until `go test` gives up.
+// getHealthz 发 GET /healthz（不传就不带 API key），超过 healthzAnswerWithin 没应答就让测试失败，而不是一直挂到 go test 超时。
+func getHealthz(t *testing.T, h *server.Hertz, headers ...ut.Header) *ut.ResponseRecorder {
+	t.Helper()
+	// Buffer 1, so the goroutine's send never blocks and it ends as soon as the handler answers. Only a
+	// handler with no time limit at all keeps it alive (blocked on a silent database) until the test binary
+	// exits, and that is the failure this helper reports.
+	// 缓冲为 1，goroutine 的发送不会被卡住，处理函数一应答它就结束。只有完全没有时限的处理函数才会让它一直活着
+	// （卡在不应答的数据库上）直到测试进程退出，而这正是这个辅助函数要报出来的失败。
+	done := make(chan *ut.ResponseRecorder, 1)
+	go func() { done <- ut.PerformRequest(h.Engine, "GET", "/healthz", nil, headers...) }()
+	select {
+	case w := <-done:
+		return w
+	case <-time.After(healthzAnswerWithin):
+		t.Fatalf("GET /healthz did not answer within %s", healthzAnswerWithin)
+		return nil
+	}
+}
+
+// GET /healthz with the database up: 200 {"status":"ok"}. It is public (no key; a wrong key changes nothing)
+// and not rate limited: both limiters hold a single token on a frozen clock, so a second request through
+// either of them would be 429.
+// 数据库正常时 GET /healthz 回 200 {"status":"ok"}。它是公开的（不需要密钥，带错的密钥也没影响），也不限流：
+// 两个限流器都只有一个令牌、时钟冻结，所以只要经过其中任何一个，第二个请求就会是 429。
+func TestHealthz(t *testing.T) {
+	db := testdb.Open(t)
+	frozen := func() time.Time { return time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC) }
+	one := RateLimit{Rate: 1, Burst: 1}
+	h := NewServer(":0", Deps{DB: db, OrderLimiter: NewLimiter(one, frozen), RegisterLimiter: NewIPLimiter(one, frozen)})
+
+	cases := []struct {
+		name    string
+		headers []ut.Header
+	}{
+		{"no API key", nil},
+		{"second request: not rate limited", nil},
+		{"third request: not rate limited", nil},
+		{"an unknown API key is ignored", []ut.Header{key("ak_wrong")}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := getHealthz(t, h, c.headers...)
+			require.Equal(t, 200, w.Code, w.Body.String())
+			require.Contains(t, w.Header().Get("Content-Type"), "application/json")
+			require.JSONEq(t, `{"status":"ok"}`, w.Body.String())
+			require.NotEmpty(t, w.Header().Get("X-Request-Id"))
+		})
+	}
+}
+
+// GET /healthz with the database down: 503 DB_UNAVAILABLE in the §7 error format, within the time limit.
+// The client gets one fixed message; the real error (which can name host, port and user) goes to the
+// server log only, on the line that carries the request_id. The password of the DSN is in neither.
+// Three ways of being down: the pool is closed, nothing listens on the port, and a server that accepts
+// the connection but never speaks, so the ping must be cut off by its own timeout.
+// 数据库不可用时 GET /healthz 在时限内按 §7 格式回 503 DB_UNAVAILABLE。客户端只拿到一句固定的话；真实错误（可能带主机、端口、用户名）
+// 只写进服务端日志，和 request_id 在同一行。DSN 里的密码两边都不出现。
+// 三种「不可用」：连接池已关闭；端口上没有服务；服务接受了连接却一直不说话，这时只能靠 ping 自己的超时来结束。
+func TestHealthzDatabaseDown(t *testing.T) {
+	const password = "hz-s3cret-pw"
+	// open builds a pool that points at addr with the password above. sql.Open only parses the DSN, it
+	// does not connect. open 建一个指向 addr、用上面密码的连接池。sql.Open 只解析 DSN，不建立连接。
+	open := func(t *testing.T, addr string) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("mysql", fmt.Sprintf("probe:%s@tcp(%s)/arena_test", password, addr))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() }) // closing twice is harmless 重复关闭没有副作用
+		return db
+	}
+	// listen opens a loopback port. Nobody ever calls Accept: the kernel still completes the TCP handshake,
+	// so a client connects fine and then waits for a MySQL greeting that never comes.
+	// listen 在回环地址上开一个端口。没有人调用 Accept：内核照样完成 TCP 握手，所以客户端能连上，然后一直等不到 MySQL 的问候包。
+	listen := func(t *testing.T) net.Listener {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() }) // closing twice only returns an error 重复关闭只是返回错误
+		return ln
+	}
+
+	cases := []struct {
+		name string
+		db   func(t *testing.T) (db *sql.DB, addr string)
+		// realErr is a part of the real error: it must be in the log and not in the answer.
+		// realErr 是真实错误的一部分：日志里必须有，响应里不能有。
+		realErr string
+	}{
+		{"the pool is closed", func(t *testing.T) (*sql.DB, string) {
+			db := open(t, "127.0.0.1:3307")
+			require.NoError(t, db.Close())
+			return db, "127.0.0.1:3307"
+		}, "sql: database is closed"},
+		{"nothing listens on the port", func(t *testing.T) (*sql.DB, string) {
+			ln := listen(t)
+			addr := ln.Addr().String()
+			require.NoError(t, ln.Close()) // the port is free again: connecting to it is refused 端口空出来了，连它会被拒绝
+			return open(t, addr), addr
+		}, "connection refused"},
+		{"the server never answers, so the ping times out", func(t *testing.T) (*sql.DB, string) {
+			addr := listen(t).Addr().String()
+			return open(t, addr), addr
+		}, "context deadline exceeded"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			logs := captureLog(t)
+			db, addr := c.db(t)
+			h := NewServer(":0", Deps{DB: db})
+
+			w := getHealthz(t, h)
+			require.Equal(t, 503, w.Code, w.Body.String())
+			require.Contains(t, w.Header().Get("Content-Type"), "application/json")
+			got := decodeError(t, w.Body.Bytes())
+			require.Equal(t, "DB_UNAVAILABLE", got.Code)
+			require.Equal(t, "database unavailable", got.Message) // fixed text, never the driver's 固定文字，绝不是驱动的错误
+			require.NotEmpty(t, got.RequestID)
+			require.Equal(t, w.Header().Get("X-Request-Id"), got.RequestID)
+			_, port, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			for _, leak := range []string{c.realErr, addr, port, "probe", password} {
+				require.NotContains(t, w.Body.String(), leak)
+			}
+
+			// The real error is logged once, with the request_id; the password is not logged at all.
+			// 真实错误带着 request_id 记一次日志；密码完全不进日志。
+			var failures []string
+			for line := range strings.SplitSeq(logs(), "\n") {
+				if strings.Contains(line, "database ping failed") {
+					failures = append(failures, line)
+				}
+			}
+			require.Len(t, failures, 1, logs())
+			require.Contains(t, failures[0], "level=ERROR")
+			require.Contains(t, failures[0], c.realErr)
+			require.Contains(t, failures[0], "request_id="+got.RequestID)
+			require.NotContains(t, logs(), password)
+		})
+	}
+}
+
+// The ping of GET /healthz runs under the request's context: once the client is gone (Hertz then cancels
+// the handler's ctx, see SenseClientDisconnection in server.go) the ping stops at once instead of holding
+// a connection for the full timeout. The database here is up, so only a ping that follows the request's
+// ctx can fail: with a context of its own the answer would be the 200 of the control request.
+// GET /healthz 的 ping 跟随请求的 context：客户端一走（Hertz 这时会取消处理函数的 ctx，见 server.go 的 SenseClientDisconnection），
+// ping 立刻停下，而不是占着连接等到超时。这里的数据库是正常的，所以只有跟随请求 ctx 的 ping 才会失败：
+// 如果它用的是自己的 context，结果就会和对照请求一样是 200。
+func TestHealthzFollowsRequestContext(t *testing.T) {
+	db := testdb.Open(t)
+	a := &handlers{Deps: Deps{DB: db}}
+	build := func(clientGone bool) *server.Hertz {
+		h := server.New()
+		h.Use(RequestID(), func(ctx context.Context, c *app.RequestContext) {
+			if clientGone {
+				gone, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = gone
+			}
+			c.Next(ctx)
+		})
+		h.GET("/healthz", a.healthz)
+		return h
+	}
+
+	w := getHealthz(t, build(false)) // control: same handler, same database 对照：同一个处理函数、同一个数据库
+	require.Equal(t, 200, w.Code, w.Body.String())
+
+	w = getHealthz(t, build(true))
+	require.Equal(t, 503, w.Code, w.Body.String())
+	require.Equal(t, "DB_UNAVAILABLE", decodeError(t, w.Body.Bytes()).Code)
 }
 
 // GET /markets/BTC-USDT/trades: public, settled trades only, newest first, limit 1..100.

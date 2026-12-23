@@ -194,7 +194,7 @@ A service with `profiles:` is **off** unless that profile is turned on. So `make
 只写 `depends_on: [mysql]` 只会等 MySQL 容器**启动**，而不是等 MySQL **能接受连接**（要几秒，第一次更久）。接口启动时的 ping 就会失败退出。有了健康检查加 `condition: service_healthy`，compose 会等到真正可用：
 
 ```
-mysql  healthy (mysqladmin ping)  →  api  healthy (wget /v1/docs)  →  web  healthy (wget /trade)
+mysql  healthy (mysqladmin ping)  →  api  healthy (wget /healthz)  →  web  healthy (wget /trade)
 ```
 
 `up --wait` then blocks until every service is healthy, so when `make demo` returns, the page really loads.
